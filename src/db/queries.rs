@@ -7,7 +7,9 @@ use super::Database;
 use crate::ingest::{
     parser::{ParsedEvent, Usage},
     pricing,
+    state::{ACTIVE_MS, Runtime, Status},
 };
+use crate::notify::Alert;
 use crate::proc::OrphanCandidate;
 
 #[derive(Debug, PartialEq)]
@@ -18,6 +20,7 @@ pub struct OrphanRecord {
 }
 
 pub struct SessionSummary {
+    pub status: String,
     pub session_id: String,
     pub harness: String,
     pub location: String,
@@ -150,6 +153,81 @@ impl Database {
         Ok(false)
     }
 
+    /// Called inside the same write transaction as the log offset and session.
+    pub fn record_activity(&self, event: &ParsedEvent, now: i64, live: bool) -> Result<()> {
+        let at = match chrono::DateTime::parse_from_rfc3339(&event.timestamp) {
+            Ok(time) => time.timestamp_millis().min(now),
+            Err(_) if live => now,
+            Err(_) => return Ok(()),
+        };
+        if now.saturating_sub(at) > ACTIVE_MS {
+            return Ok(());
+        }
+        let (latest, saved): (String, Option<String>) = self
+            .conn
+            .prepare_cached(
+                "SELECT s.last_event_at,r.signals FROM sessions s
+             LEFT JOIN session_runtime r USING(session_id) WHERE s.session_id=?1",
+            )?
+            .query_row([&event.session_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if !event.timestamp.is_empty() && event.timestamp < latest {
+            return Ok(());
+        }
+        let mut runtime: Runtime = saved
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        runtime.apply(at, &event.signals);
+        self.conn
+            .prepare_cached(
+                "INSERT INTO session_runtime(session_id,signals) VALUES (?1,?2)
+             ON CONFLICT(session_id) DO UPDATE SET signals=excluded.signals",
+            )?
+            .execute(params![event.session_id, serde_json::to_string(&runtime)?])?;
+        Ok(())
+    }
+
+    /// Return the current alertable set only after committing the corresponding statuses.
+    pub fn evaluate_sessions(&self, now: i64) -> Result<Vec<Alert>> {
+        let tx = self.begin_batch()?;
+        let mut alerts = Vec::new();
+        let mut changes = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT session_id,signals,consecutive_errors,status,harness,coalesce(repo_root,cwd)
+                 FROM session_runtime JOIN sessions USING(session_id)"
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let runtime: Runtime = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                let previous: String = row.get(3)?;
+                let status = runtime.classify(now, row.get(2)?, &previous);
+                if matches!(status, Status::Waiting | Status::Looping) {
+                    alerts.push(Alert {
+                        session_id: row.get(0)?,
+                        status,
+                        harness: row.get(4)?,
+                        location: row.get(5)?,
+                    });
+                }
+                if status == Status::Idle || status.as_str() != previous {
+                    changes.push((row.get::<_, String>(0)?, status));
+                }
+            }
+        }
+        for (session, status) in changes {
+            tx.prepare_cached("UPDATE sessions SET status=?2 WHERE session_id=?1")?
+                .execute(params![session, status.as_str()])?;
+            if status == Status::Idle {
+                tx.prepare_cached("DELETE FROM session_runtime WHERE session_id=?1")?
+                    .execute([session])?;
+            }
+        }
+        tx.commit()?;
+        Ok(alerts)
+    }
+
     pub fn record_message_usage(&self, e: &ParsedEvent, usage: &Usage) -> Result<()> {
         let model = match &e.model {
             Some(model) => model.clone(),
@@ -199,7 +277,7 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT s.session_id,s.harness,coalesce(s.repo_root,s.cwd),coalesce(s.model,''),
                     coalesce(sum(u.input_tokens+u.output_tokens+u.cache_read_tokens+u.cache_creation_tokens),0),
-                    coalesce(sum(u.est_cost_usd),0.0)
+                    coalesce(sum(u.est_cost_usd),0.0),s.status
              FROM sessions s LEFT JOIN message_usage u ON s.session_id=u.session_id
              GROUP BY s.session_id ORDER BY s.last_event_at DESC,s.session_id"
         )?;
@@ -211,6 +289,7 @@ impl Database {
                 model: row.get(3)?,
                 total_tokens: row.get(4)?,
                 est_cost_usd: row.get(5)?,
+                status: row.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

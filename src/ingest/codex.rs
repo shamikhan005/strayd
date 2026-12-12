@@ -159,7 +159,33 @@ pub fn parse(row: &Value, state: &mut State) -> Option<ParsedEvent> {
                 state.turn_id = string(&p["turn_id"]);
             }
         }
-        ("event_msg", "task_started") => state.turn_id = string(&p["turn_id"]),
+        ("event_msg", "task_started" | "turn_started") => {
+            state.turn_id = string(&p["turn_id"]);
+            event.turn(false);
+        }
+        (
+            "event_msg",
+            "task_complete" | "task_completed" | "turn_complete" | "turn_completed"
+            | "turn_aborted",
+        ) => event.turn(true),
+        (
+            "event_msg",
+            "approval_request"
+            | "exec_approval_request"
+            | "apply_patch_approval_request"
+            | "request_user_input",
+        ) => {
+            event.tool_call(call_id(p), "approval".into(), &p["command"]);
+        }
+        (
+            "event_msg",
+            "approval_response"
+            | "approval_result"
+            | "user_input_response"
+            | "request_user_input_response",
+        ) => {
+            event.tool_result(call_id(p), false, &Value::Null);
+        }
         ("event_msg", "thread_settings_applied") => {
             event.model = string(&p["thread_settings"]["model"]);
             event.cwd = string(&p["thread_settings"]["cwd"]);
@@ -185,15 +211,35 @@ pub fn parse(row: &Value, state: &mut State) -> Option<ParsedEvent> {
             };
             state.message(&mut event, role, &p["content"], true);
         }
-        ("event_msg", "user_message") => state.message(&mut event, "user", &p["message"], false),
+        ("event_msg", "user_message") => {
+            event.turn(false);
+            state.message(&mut event, "user", &p["message"], false);
+        }
         ("event_msg", "agent_message") => {
             state.message(&mut event, "assistant", &p["message"], false)
         }
         ("response_item", "function_call" | "custom_tool_call" | "local_shell_call") => {
-            event.tool = string(&p["name"]).or_else(|| Some(subtype.to_owned()));
+            let input = p
+                .get("arguments")
+                .or_else(|| p.get("input"))
+                .unwrap_or(&p["action"]);
+            event.tool_call(
+                call_id(p),
+                string(&p["name"]).unwrap_or_else(|| subtype.to_owned()),
+                input,
+            );
         }
-        ("response_item", "function_call_output" | "custom_tool_call_output") => {
+        (
+            "response_item",
+            "function_call_output" | "custom_tool_call_output" | "local_shell_call_output",
+        ) => {
             tool_output(state, &mut event, p, &p["output"]);
+        }
+        ("event_msg", "exec_command_begin") => {
+            event.tool_call(call_id(p), "shell".into(), &p["command"]);
+        }
+        ("event_msg", "item_started") if p["item"]["type"] == "CommandExecution" => {
+            event.tool_call(call_id(&p["item"]), "shell".into(), &p["item"]["command"]);
         }
         ("event_msg", "exec_command_end") => {
             tool_output(state, &mut event, p, &p["aggregated_output"]);
@@ -217,12 +263,18 @@ pub fn parse(row: &Value, state: &mut State) -> Option<ParsedEvent> {
     Some(event)
 }
 
+fn call_id(payload: &Value) -> Option<String> {
+    string(&payload["call_id"])
+        .or_else(|| string(&payload["id"]))
+        .or_else(|| string(&payload["request_id"]))
+}
+
 fn tool_output(state: &mut State, event: &mut ParsedEvent, payload: &Value, output: &Value) {
-    let id = string(&payload["call_id"]).or_else(|| string(&payload["id"]));
+    let id = call_id(payload);
     if id.is_some() && id == state.last_tool_result {
         return;
     }
-    state.last_tool_result = id;
+    state.last_tool_result = id.clone();
     let decoded = output
         .as_str()
         .filter(|s| s.trim_start().starts_with('{'))
@@ -246,7 +298,7 @@ fn tool_output(state: &mut State, event: &mut ParsedEvent, payload: &Value, outp
         || payload["is_error"] == true
         || body["is_error"] == true
         || matches!(payload["status"].as_str(), Some("failed" | "error"));
-    event.tool_result(failed, body.get("output").unwrap_or(output));
+    event.tool_result(id, failed, body.get("output").unwrap_or(output));
 }
 
 #[cfg(test)]

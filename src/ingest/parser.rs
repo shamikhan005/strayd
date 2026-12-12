@@ -5,7 +5,7 @@ use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{RawLogLine, claude, codex};
+use super::{RawLogLine, claude, codex, state::Signal};
 
 /// All categories are disjoint, including on providers that report nested totals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +33,7 @@ pub struct ParsedEvent {
     pub git_branch: Option<String>,
     pub model: Option<String>,
     pub tool: Option<String>,
+    pub signals: Vec<Signal>,
     pub errors: u32,
     pub had_tool_error: bool,
     pub reset_errors: bool,
@@ -41,7 +42,23 @@ pub struct ParsedEvent {
 }
 
 impl ParsedEvent {
-    pub fn tool_result(&mut self, failed: bool, output: &Value) {
+    pub fn turn(&mut self, complete: bool) {
+        self.reset_errors = true;
+        self.errors = 0;
+        self.signals.push(if complete {
+            Signal::Complete
+        } else {
+            Signal::Start
+        });
+    }
+
+    pub fn tool_call(&mut self, id: Option<String>, name: String, input: &Value) {
+        self.signals.push(Signal::call(id, &name, input));
+        self.tool = Some(name);
+    }
+
+    pub fn tool_result(&mut self, id: Option<String>, failed: bool, output: &Value) {
+        self.signals.push(Signal::Result { id, failed });
         if failed {
             self.had_tool_error = true;
             self.errors += 1;

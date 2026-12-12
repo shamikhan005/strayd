@@ -1,10 +1,11 @@
 mod config;
 mod db;
 mod ingest;
+mod notify;
 mod proc;
 
 use std::{
-    io,
+    io::{self, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -12,12 +13,14 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tracing_subscriber::EnvFilter;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use config::Config;
 use db::{Database, OrphanRecord, SessionSummary};
 use ingest::Tailer;
+use notify::{Alerts, Desktop};
 use proc::Scanner;
 
 #[tokio::main(flavor = "current_thread")]
@@ -28,17 +31,43 @@ async fn main() -> Result<()> {
         .try_init()
         .map_err(anyhow::Error::from_boxed)?;
 
-    let config = Config::load()?;
-    if std::env::args_os().skip(1).any(|arg| arg == "--orphans") {
-        let db = Database::open(&config.db_path)?;
-        scan_orphans(&mut Scanner::new()?, &db, false)?;
-        return print_orphans(&mut io::stdout().lock(), &db.list_orphan_processes()?);
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let notify = !args.iter().any(|arg| arg == "--no-notify");
+    let args = args
+        .iter()
+        .filter(|arg| *arg != "--no-notify")
+        .map(|arg| arg.to_str().context("invalid argument"))
+        .collect::<Result<Vec<_>>>()?;
+    match args.as_slice() {
+        ["--reap", pid, "--start-time", start] => {
+            let pid = pid.parse().context("invalid PID")?;
+            let start = start.parse().context("invalid start time in seconds")?;
+            let outcome = proc::reaper::reap_process(&mut sysinfo::System::new()?, pid, start)?;
+            writeln!(io::stdout().lock(), "{outcome:?}")?;
+            Ok(())
+        }
+        ["--orphans"] => {
+            let db = Database::open(&Config::load()?.db_path)?;
+            scan_orphans(&mut Scanner::new()?, &db, false)?;
+            print_orphans(&mut io::stdout().lock(), &db.list_orphan_processes()?)
+        }
+        ["--summary"] => {
+            let config = Config::load()?;
+            let tailer = Tailer::new(Database::open(&config.db_path)?, Arc::default());
+            print_summary(&mut io::stdout().lock(), &tailer.summary(&config)?)
+        }
+        [] => {
+            let alerts = if notify {
+                Alerts::new(Desktop)
+            } else {
+                Alerts::default()
+            };
+            run(Config::load()?, alerts, tokio::signal::ctrl_c()).await
+        }
+        _ => anyhow::bail!(
+            "Usage: strayd [--no-notify] [--summary | --orphans | --reap <pid> --start-time <sec>]"
+        ),
     }
-    if std::env::args().skip(1).any(|arg| arg == "--summary") {
-        let tailer = Tailer::new(Database::open(&config.db_path)?, Arc::default());
-        return print_summary(&mut io::stdout().lock(), &tailer.summary(&config)?);
-    }
-    run(config, tokio::signal::ctrl_c()).await
 }
 
 fn scan_orphans(scanner: &mut Scanner, db: &Database, live: bool) -> Result<()> {
@@ -52,12 +81,41 @@ fn scan_orphans(scanner: &mut Scanner, db: &Database, live: bool) -> Result<()> 
     Ok(())
 }
 
+fn clipped(value: &str, max: usize, keep_end: bool) -> String {
+    let value = value.replace(char::is_control, " ");
+    if value.width() <= max {
+        return value;
+    }
+    let mut remaining = max - 1;
+    let fits = |c: &char| {
+        let width = c.width().unwrap_or_default();
+        if width > remaining {
+            return false;
+        }
+        remaining -= width;
+        true
+    };
+    if keep_end {
+        let tail = value.chars().rev().take_while(fits).collect::<Vec<_>>();
+        format!("…{}", tail.into_iter().rev().collect::<String>())
+    } else {
+        format!("{}…", value.chars().take_while(fits).collect::<String>())
+    }
+}
+
 fn print_orphans(out: &mut impl io::Write, rows: &[OrphanRecord]) -> Result<()> {
-    writeln!(
-        out,
-        "{:<7} | {:<10} | {:<20} | {:>8} | {:<12} | {:<20} | Repo/CWD",
-        "PID", "StartTime", "Name", "RAM MB", "Ports", "Reason"
-    )?;
+    let mut table = vec![
+        [
+            "PID",
+            "StartTime",
+            "Name",
+            "RAM MB",
+            "Ports",
+            "Reason",
+            "Repo/CWD",
+        ]
+        .map(String::from),
+    ];
     for row in rows {
         let p = &row.process;
         let location = p.repo_root.as_deref().or(p.cwd.as_deref()).unwrap_or("-");
@@ -67,17 +125,31 @@ fn print_orphans(out: &mut impl io::Write, rows: &[OrphanRecord]) -> Result<()> 
             .map(u16::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        writeln!(
-            out,
-            "{:<7} | {:<10} | {:<20} | {:>8.1} | {:<12} | {:<20} | {}",
-            p.pid,
-            p.start_time_sec,
-            p.name.replace(char::is_control, " "),
-            p.memory_bytes as f64 / 1_048_576.,
-            if ports.is_empty() { "-" } else { &ports },
-            p.reason,
-            location.replace(char::is_control, " ")
-        )?;
+        table.push([
+            p.pid.to_string(),
+            p.start_time_sec.to_string(),
+            clipped(&p.name, 32, false),
+            format!("{:.1}", p.memory_bytes as f64 / 1_048_576.),
+            if ports.is_empty() { "-".into() } else { ports },
+            p.reason.clone(),
+            clipped(location, 60, true),
+        ]);
+    }
+    let mut widths = [0; 7];
+    for row in &table {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.width());
+        }
+    }
+    for row in table {
+        for (i, cell) in row.iter().enumerate() {
+            let pad = widths[i] - cell.width();
+            match i {
+                6 => writeln!(out, "{cell}")?,
+                3 => write!(out, "{:pad$}{cell} | ", "")?,
+                _ => write!(out, "{cell}{:pad$} | ", "")?,
+            }
+        }
     }
     Ok(())
 }
@@ -85,33 +157,39 @@ fn print_orphans(out: &mut impl io::Write, rows: &[OrphanRecord]) -> Result<()> 
 fn print_summary(out: &mut impl io::Write, rows: &[SessionSummary]) -> Result<()> {
     writeln!(
         out,
-        "{:<8} {:<10} {:<34} {:<24} {:>12} {:>12}",
-        "Harness", "Session", "Repo/cwd", "Model", "Tokens", "Est USD"
+        "{:<8} {:<10} {:<8} {:<34} {:<24} {:>12} {:>12}",
+        "Harness", "Session", "Status", "Repo/cwd", "Model", "Tokens", "Est USD"
     )?;
     for row in rows {
-        let mut location = row.location.replace(char::is_control, " ");
-        if let Some((start, _)) = location.char_indices().rev().nth(32)
-            && location[..start].chars().count() > 1
-        {
-            location.replace_range(..start, "…");
-        }
+        let location = clipped(&row.location, 34, true);
+        let cost = if row.est_cost_usd == 0. && !ingest::pricing::is_priced(&row.model) {
+            "-".into()
+        } else {
+            format!("${:.6}", row.est_cost_usd)
+        };
         writeln!(
             out,
-            "{:<8} {:<10.10} {:<34.34} {:<24.24} {:>12} {:>12.6}",
+            "{:<8} {:<10.10} {:<8} {:<34} {:<24.24} {:>12} {:>12}",
             row.harness,
             row.session_id.replace(char::is_control, " "),
+            row.status,
             location,
             row.model.replace(char::is_control, " "),
             row.total_tokens,
-            row.est_cost_usd
+            cost
         )?;
     }
     Ok(())
 }
 
-async fn run(config: Config, shutdown: impl Future<Output = io::Result<()>>) -> Result<()> {
+async fn run(
+    config: Config,
+    alerts: Alerts,
+    shutdown: impl Future<Output = io::Result<()>>,
+) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
-    let tailer = Tailer::new(Database::open(&config.db_path)?, Arc::clone(&stop));
+    let tailer =
+        Tailer::new(Database::open(&config.db_path)?, Arc::clone(&stop)).with_alerts(alerts);
     let mut db = Database::open(&config.db_path)?;
     let mut scanner = Scanner::new()?;
     let mut interval = tokio::time::interval(Duration::from_secs(5));
@@ -145,6 +223,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn orphan_table_aligns_wide_names_and_keeps_the_path_suffix() -> Result<()> {
+        let row = OrphanRecord {
+            process: proc::OrphanCandidate {
+                pid: 42,
+                start_time_sec: 1234567890,
+                name: "工具".repeat(18),
+                cmdline: String::new(),
+                cwd: None,
+                repo_root: Some(format!("{}/my-repo", "path/".repeat(20))),
+                bound_ports: vec![12345, 12346, 12347],
+                memory_bytes: 1_048_576,
+                cpu_pct: 0.,
+                reason: "reused_ancestor_pid".into(),
+            },
+            first_seen_at: String::new(),
+            last_seen_at: String::new(),
+        };
+        let mut output = Vec::new();
+        print_orphans(&mut output, &[row])?;
+        let output = String::from_utf8(output)?;
+        let mut lines = output.lines();
+        let header = lines.next().unwrap();
+        let row = lines.next().unwrap();
+        for (a, b) in header.split('|').zip(row.split('|')).take(6) {
+            assert_eq!(a.width(), b.width());
+        }
+        assert!(row.ends_with("my-repo"));
+        assert_eq!(row.matches('…').count(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn summary_scans_then_prints_one_compact_row_per_session() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let config = Config {
@@ -165,7 +275,8 @@ mod tests {
         print_summary(&mut buf, &tailer.summary(&config)?)?;
         let table = String::from_utf8(buf)?;
         assert_eq!(table.lines().count(), 2);
-        for value in ["claude", "project", "unknown", "981", "0.000000"] {
+        assert!(table.trim_end().ends_with('-'));
+        for value in ["claude", "project", "unknown", "981", "Status", "idle"] {
             assert!(table.contains(value));
         }
         Ok(())
@@ -181,6 +292,7 @@ mod tests {
                 codex_sessions_dir: root.join("sessions"),
                 db_path: root.join("data/strayd.db"),
             },
+            Alerts::default(),
             async { Ok(()) },
         )
         .await?;

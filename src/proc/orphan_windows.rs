@@ -1,5 +1,24 @@
 use super::{MAX_HOPS, Node};
 
+const DESKTOP: &[&str] = &[
+    "chatgpt",
+    "claude",
+    "agy",
+    "code",
+    "cursor",
+    "antigravity",
+    "zed",
+    "sihost",
+];
+
+pub(super) fn candidate_override(name: &str) -> Option<bool> {
+    let stem = name.strip_suffix(".exe")?;
+    if DESKTOP.contains(&stem) || stem == "explorer" {
+        return Some(false);
+    }
+    matches!(stem, "node" | "node_repl" | "cmd").then_some(true)
+}
+
 const ATTACHED: &[&str] = &[
     "bash",
     "zsh",
@@ -14,10 +33,6 @@ const ATTACHED: &[&str] = &[
     "alacritty",
     "conhost",
     "openconsole",
-    "code",
-    "cursor",
-    "antigravity",
-    "zed",
     "idea64",
 ];
 
@@ -44,7 +59,14 @@ pub(super) fn classify<'a>(
             });
         }
         let name = parent.name.to_ascii_lowercase();
-        if ATTACHED.contains(&name.strip_suffix(".exe").unwrap_or(&name)) {
+        let stem = name.strip_suffix(".exe").unwrap_or(&name);
+        if stem == "explorer" {
+            // Explorer launches both desktop hosts and detached CLI processes.
+            let child_name = child.name.to_ascii_lowercase();
+            let child_stem = child_name.strip_suffix(".exe").unwrap_or(&child_name);
+            return (!DESKTOP.contains(&child_stem)).then_some("detached_tree");
+        }
+        if ATTACHED.contains(&stem) || DESKTOP.contains(&stem) {
             return None;
         }
         child = parent;
@@ -56,6 +78,55 @@ pub(super) fn classify<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_children_require_the_original_living_host() {
+        let host = Node {
+            parent: Some(1),
+            start: 5,
+            name: "ChatGPT.exe",
+        };
+        for name in [
+            "ChatGPT.exe",
+            "Claude.exe",
+            "Cursor.exe",
+            "Code.exe",
+            "Antigravity.exe",
+            "agy.exe",
+            "explorer.exe",
+        ] {
+            assert!(!super::super::candidate(name, "codex mcp"));
+        }
+        for name in [
+            "codex.exe",
+            "codex-code-mode-host.exe",
+            "codex-computer-use-swift.exe",
+            "node_repl.exe",
+            "node.exe",
+            "cmd.exe",
+            "mcp.exe",
+        ] {
+            let child = Node {
+                parent: Some(2),
+                start: 10,
+                name,
+            };
+            assert!(super::super::candidate(name, name));
+            assert_eq!(classify(child, |_| Some(host)), None);
+            assert_eq!(classify(child, |_| None), Some("dead_parent"));
+            assert_eq!(
+                classify(child, |_| Some(Node { start: 11, ..host })),
+                Some("reused_parent_pid")
+            );
+            assert_eq!(
+                classify(child, |_| Some(Node {
+                    name: "explorer.exe",
+                    ..host
+                })),
+                Some("detached_tree")
+            );
+        }
+    }
 
     #[test]
     fn checks_each_link_before_trusting_terminal_names() {

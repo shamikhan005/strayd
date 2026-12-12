@@ -5,6 +5,7 @@ use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
 pub enum ReapOutcome {
     Terminated,
     SkippedMismatch,
+    NotFound,
 }
 
 fn refresh(sys: &mut System, pid: Pid) -> Option<&Process> {
@@ -29,23 +30,27 @@ pub fn reap_process(
     if !(2..=i32::MAX as u32).contains(&pid) || expected_start_time_sec == 0 {
         return Ok(ReapOutcome::SkippedMismatch);
     }
-    platform::terminate(sys, Pid::from_u32(pid), expected_start_time_sec)
-}
-
-fn verified(sys: &mut System, pid: Pid, start: u64) -> Option<&Process> {
-    refresh(sys, pid).filter(|p| p.start_time() == start)
+    let pid = Pid::from_u32(pid);
+    let Some(process) = refresh(sys, pid) else {
+        return Ok(ReapOutcome::NotFound);
+    };
+    if process.start_time() != expected_start_time_sec {
+        return Ok(ReapOutcome::SkippedMismatch);
+    }
+    platform::signal(process)?;
+    #[cfg(windows)]
+    return Ok(ReapOutcome::Terminated);
+    #[cfg(unix)]
+    platform::wait(sys, pid, expected_start_time_sec)
 }
 
 #[cfg(windows)]
 mod platform {
     use super::*;
 
-    pub(super) fn terminate(sys: &mut System, pid: Pid, start: u64) -> Result<ReapOutcome> {
-        let Some(process) = verified(sys, pid, start) else {
-            return Ok(ReapOutcome::SkippedMismatch);
-        };
-        anyhow::ensure!(process.kill(), "failed to terminate PID {pid}");
-        Ok(ReapOutcome::Terminated)
+    pub(super) fn signal(process: &Process) -> Result<()> {
+        anyhow::ensure!(process.kill(), "failed to terminate PID {}", process.pid());
+        Ok(())
     }
 
     #[test]
@@ -60,14 +65,16 @@ mod platform {
     use std::time::{Duration, Instant};
     use sysinfo::Signal;
 
-    pub(super) fn terminate(sys: &mut System, pid: Pid, start: u64) -> Result<ReapOutcome> {
-        let Some(process) = verified(sys, pid, start) else {
-            return Ok(ReapOutcome::SkippedMismatch);
-        };
+    pub(super) fn signal(process: &Process) -> Result<()> {
         anyhow::ensure!(
             process.kill_with(Signal::Term) == Some(true),
-            "SIGTERM failed for PID {pid}"
+            "SIGTERM failed for PID {}",
+            process.pid()
         );
+        Ok(())
+    }
+
+    pub(super) fn wait(sys: &mut System, pid: Pid, start: u64) -> Result<ReapOutcome> {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -152,10 +159,7 @@ mod tests {
         assert_eq!(reap_process(&mut sys, pid, start)?, ReapOutcome::Terminated);
         let status = child.wait()?;
         assert!(!status.success());
-        assert_eq!(
-            reap_process(&mut sys, pid, start)?,
-            ReapOutcome::SkippedMismatch
-        );
+        assert_eq!(reap_process(&mut sys, pid, start)?, ReapOutcome::NotFound);
         Ok(status)
     }
 }

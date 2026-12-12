@@ -23,6 +23,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     consecutive_errors INTEGER NOT NULL DEFAULT 0
 );
 
+-- Only active sessions need a clock tick. Keep their signals with log checkpoints.
+CREATE TABLE IF NOT EXISTS session_runtime (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    signals TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS message_usage (
     message_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,

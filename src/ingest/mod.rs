@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -12,11 +12,13 @@ use walkdir::WalkDir;
 
 use crate::config::Config;
 use crate::db::{Database, FileOffset, SessionSummary};
+use crate::notify::Alerts;
 
 mod claude;
 mod codex;
 pub mod parser;
 pub mod pricing;
+pub mod state;
 
 pub struct RawLogLine<'a> {
     pub harness: &'a str,
@@ -28,6 +30,7 @@ pub struct Tailer {
     stop: Arc<AtomicBool>,
     repos: parser::RepoCache,
     live: bool,
+    alerts: Alerts,
 }
 
 impl Tailer {
@@ -37,7 +40,19 @@ impl Tailer {
             stop,
             repos: parser::RepoCache::default(),
             live: false,
+            alerts: Alerts::default(),
         }
+    }
+
+    pub fn with_alerts(mut self, alerts: Alerts) -> Self {
+        self.alerts = alerts;
+        self
+    }
+
+    fn evaluate(&mut self, now: i64) -> Result<()> {
+        let snapshot = self.db.evaluate_sessions(now)?;
+        self.alerts.update(snapshot, self.live);
+        Ok(())
     }
 
     fn roots(config: &Config) -> Result<Vec<(PathBuf, &'static str)>> {
@@ -57,6 +72,7 @@ impl Tailer {
 
     pub fn summary(mut self, config: &Config) -> Result<Vec<SessionSummary>> {
         self.scan_roots(&Self::roots(config)?);
+        self.evaluate(Utc::now().timestamp_millis())?;
         self.db.list_sessions_summary()
     }
 
@@ -94,6 +110,7 @@ impl Tailer {
         // Register both watches before scanning so writes during startup are queued.
         self.scan_roots(&roots);
         if !self.stop.load(Ordering::Acquire) {
+            self.evaluate(Utc::now().timestamp_millis())?;
             let rows = self.db.list_sessions_summary()?;
             let tokens: i64 = rows.iter().map(|r| r.total_tokens).sum();
             let cost: f64 = rows.iter().map(|r| r.est_cost_usd).sum();
@@ -105,11 +122,22 @@ impl Tailer {
             );
             self.live = true;
         }
+        let period = Duration::from_secs(2);
+        let mut tick = Instant::now() + period;
         while !self.stop.load(Ordering::Acquire) {
+            if Instant::now() >= tick {
+                if let Err(error) = self.evaluate(Utc::now().timestamp_millis()) {
+                    tracing::warn!(%error, "Could not update session states");
+                }
+                tick = Instant::now() + period;
+            }
             if rescan.swap(false, Ordering::AcqRel) {
                 self.scan_roots(&roots);
             }
-            match pending.recv_timeout(Duration::from_millis(250)) {
+            match pending.recv_timeout(
+                tick.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(250)),
+            ) {
                 Ok(event) => self.handle_event(&roots, event),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -239,6 +267,9 @@ impl Tailer {
             offset.parser_state = serde_json::to_string(&state)?;
             self.db.upsert_file_offset(key, &offset)?;
             batch.commit()?;
+            if self.live {
+                self.evaluate(Utc::now().timestamp_millis())?;
+            }
             if finished || offset.byte_offset == size {
                 break;
             }
@@ -249,6 +280,7 @@ impl Tailer {
     fn persist(db: &Database, event: &parser::ParsedEvent, live: bool) -> Result<()> {
         let harness = event.harness;
         let new = db.upsert_session(event)?;
+        db.record_activity(event, Utc::now().timestamp_millis(), live)?;
         if let Some(usage) = &event.usage {
             db.record_message_usage(event, usage)?;
         }
@@ -282,8 +314,97 @@ mod tests {
         ))
     }
 
+    #[test]
+    fn undated_live_metadata_does_not_mask_a_timestamped_approval() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("session.jsonl");
+        let mut tailer = setup(temp.path())?;
+        tailer.live = true;
+        let request = json!({"type":"event_msg",
+            "timestamp":Utc::now()-chrono::Duration::seconds(15),
+            "payload":{"type":"approval_request","request_id":"r"}});
+        let meta = json!({"type":"session_meta","payload":{"id":"live"}});
+        fs::write(&path, format!("{meta}\n{request}\n"))?;
+        tailer.tail_file(&path, "codex")?;
+        assert_eq!(tailer.db.list_sessions_summary()?[0].status, "waiting");
+        Ok(())
+    }
+
+    #[test]
+    fn pending_codex_call_survives_restart_and_resolves_by_id() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("session.jsonl");
+        let now = Utc::now();
+        let line = |kind: &str, payload: serde_json::Value| {
+            format!(
+                "{}\n",
+                json!({"timestamp":now,"type":kind,"payload":payload})
+            )
+        };
+        fs::write(
+            &path,
+            line("session_meta", json!({"id":"session"}))
+                + &line(
+                    "response_item",
+                    json!({"type":"function_call","name":"shell","call_id":"one","arguments":"test"}),
+                ),
+        )?;
+        let mut tailer = setup(temp.path())?;
+        tailer.tail_file(&path, "codex")?;
+        let status = |tailer: &mut Tailer, elapsed: i64| -> Result<String> {
+            tailer.evaluate(now.timestamp_millis() + elapsed)?;
+            Ok(tailer.db.list_sessions_summary()?.remove(0).status)
+        };
+        assert_eq!(status(&mut tailer, 0)?, "working");
+        drop(tailer);
+        let mut tailer = setup(temp.path())?;
+        assert_eq!(status(&mut tailer, 10_000)?, "waiting");
+        for (id, expected) in [("two", "waiting"), ("one", "working")] {
+            append(
+                &path,
+                line(
+                    "response_item",
+                    json!({"type":"function_call_output","call_id":id,"output":"ok"}),
+                )
+                .as_bytes(),
+            )?;
+            tailer.tail_file(&path, "codex")?;
+            assert_eq!(status(&mut tailer, 11_000)?, expected);
+        }
+        append(
+            &path,
+            line("event_msg", json!({"type":"task_complete"})).as_bytes(),
+        )?;
+        tailer.tail_file(&path, "codex")?;
+        assert_eq!(status(&mut tailer, 12_000)?, "idle");
+        Ok(())
+    }
+
+    #[test]
+    fn claude_failures_trigger_looping_until_success_then_inactivity() -> Result<()> {
+        let temp = tempdir()?;
+        let mut tailer = setup(temp.path())?;
+        let path = temp.path().join("session.jsonl");
+        let now = Utc::now();
+        for (i, expected) in ["working", "working", "looping", "working"]
+            .iter()
+            .enumerate()
+        {
+            let row = json!({"sessionId":"demo","type":"user","timestamp":now,
+                "message":{"content":[{"type":"tool_result","tool_use_id":i.to_string(),"is_error":i<3}]}});
+            append(&path, format!("{row}\n").as_bytes())?;
+            tailer.tail_file(&path, "claude")?;
+            tailer.evaluate(now.timestamp_millis())?;
+            assert_eq!(tailer.db.list_sessions_summary()?[0].status, *expected);
+        }
+        tailer.evaluate(now.timestamp_millis() + 60_001)?;
+        assert_eq!(tailer.db.list_sessions_summary()?[0].status, "idle");
+        Ok(())
+    }
+
     fn append(path: &Path, bytes: &[u8]) -> Result<()> {
         OpenOptions::new()
+            .create(true)
             .append(true)
             .open(path)?
             .write_all(bytes)?;

@@ -16,8 +16,6 @@ mod orphan;
 #[path = "orphan_unix.rs"]
 mod orphan;
 
-// Explicit action API only. There is no automatic reaping in the scanner.
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod reaper;
 
 const KEYWORDS: &[&str] = &[
@@ -84,6 +82,22 @@ fn candidate(name: &str, cmdline: &str) -> bool {
     }
     let name = name.to_ascii_lowercase();
     let cmdline = cmdline.to_ascii_lowercase();
+    if cmdline.split_ascii_whitespace().any(|arg| {
+        matches!(
+            arg.trim_matches(['"', '\'']),
+            "--type=gpu-process"
+                | "--type=renderer"
+                | "--type=utility"
+                | "--type=crashpad-handler"
+                | "--type=zygote"
+        )
+    }) {
+        return false;
+    }
+    #[cfg(windows)]
+    if let Some(include) = orphan::candidate_override(&name) {
+        return include;
+    }
     KEYWORDS
         .iter()
         .any(|keyword| name.contains(keyword) || cmdline.contains(keyword))
@@ -201,6 +215,8 @@ mod tests {
         assert!(!candidate("strayd.exe", "strayd --codex"));
         assert!(!candidate("codex", "  "));
         assert!(!candidate("node", "node app.js"));
+        assert!(!candidate("codex.exe", "codex.exe --type=gpu-process"));
+        assert!(!candidate("node.exe", "node --TYPE=renderer mcp"));
     }
 
     #[test]

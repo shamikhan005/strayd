@@ -7,6 +7,9 @@ pub fn parse(row: &Value) -> Option<ParsedEvent> {
         "assistant" => "assistant",
         "user" => "user",
         "error" => "error",
+        "permission_request" | "approval_request" => "approval",
+        "permission_response" | "approval_response" | "approval_result" => "decision",
+        "system" if row["subtype"] == "turn_duration" => "complete",
         _ => return None,
     };
     let mut session_id = string(&row["sessionId"])?;
@@ -43,12 +46,35 @@ pub fn parse(row: &Value) -> Option<ParsedEvent> {
     }
 
     let content = &message["content"];
+    if matches!(role, "approval" | "decision") {
+        let id = string(&row["tool_use_id"])
+            .or_else(|| string(&row["request_id"]))
+            .or_else(|| string(&row["id"]));
+        if role == "approval" {
+            event.tool_call(id, "approval".into(), &row["input"]);
+        } else {
+            event.tool_result(id, false, &Value::Null);
+        }
+    } else if role == "user"
+        && (content.is_string()
+            || content.as_array().is_some_and(|blocks| {
+                blocks.iter().any(|b| b["type"] == "text")
+                    && !blocks.iter().any(|b| b["type"] == "tool_result")
+            }))
+    {
+        event.turn(false);
+    }
     if let Some(blocks) = content.as_array() {
         for block in blocks {
             match block["type"].as_str() {
                 Some("text") => event.text(role, &block["text"]),
-                Some("tool_use") => event.tool = string(&block["name"]),
-                Some("tool_result") => event.tool_result(
+                Some("tool_use" | "approval_request") => event.tool_call(
+                    string(&block["id"]),
+                    string(&block["name"]).unwrap_or_else(|| "tool".into()),
+                    &block["input"],
+                ),
+                Some("tool_result" | "approval_result") => event.tool_result(
+                    string(&block["tool_use_id"]).or_else(|| string(&block["request_id"])),
                     block["is_error"].as_bool().unwrap_or(false),
                     &block["content"],
                 ),
@@ -61,6 +87,14 @@ pub fn parse(row: &Value) -> Option<ParsedEvent> {
     } else if role == "error" {
         event.text(role, message);
         event.text(role, &row["error"]["message"]);
+    }
+    if role == "complete"
+        || matches!(
+            message["stop_reason"].as_str(),
+            Some("end_turn" | "stop_sequence")
+        )
+    {
+        event.turn(true);
     }
     Some(event)
 }

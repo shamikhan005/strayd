@@ -2,6 +2,52 @@ use std::process::Command;
 
 use anyhow::Result;
 use rusqlite::Connection;
+use sysinfo::{Pid, ProcessesToUpdate, System};
+
+#[test]
+fn reap_cli_requires_both_values_and_rechecks_the_target() -> Result<()> {
+    if std::env::var_os("STRAYD_CLI_TEST_CHILD").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(15));
+        return Ok(());
+    }
+    let mut child = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "reap_cli_requires_both_values_and_rechecks_the_target",
+        ])
+        .env("STRAYD_CLI_TEST_CHILD", "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    let mut sys = System::new()?;
+    let key = Pid::from_u32(pid);
+    sys.refresh_processes(ProcessesToUpdate::Some(&[key]), true);
+    let start = sys.process(key).unwrap().start_time();
+    assert_ne!(start, 0);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_strayd"));
+    command.arg("--reap").arg(pid.to_string());
+    assert!(!command.output()?.status.success());
+    let reap = |time: u64| -> Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_strayd"))
+            .arg("--reap")
+            .arg(pid.to_string())
+            .arg("--start-time")
+            .arg(time.to_string())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    };
+    assert_eq!(reap(start + 1)?, "SkippedMismatch");
+    assert!(child.try_wait()?.is_none());
+    assert_eq!(reap(start)?, "Terminated");
+    assert!(!child.wait()?.success());
+    assert_eq!(reap(start)?, "NotFound");
+    Ok(())
+}
 
 #[test]
 fn one_shot_prints_the_synced_snapshot_and_prunes_old_rows() -> Result<()> {

@@ -63,7 +63,7 @@ const RATES: &[(&str, [f64; 4])] = &[
     ("o4-mini", [1.1, 4.4, 0.275, 1.1]),
 ];
 
-pub fn estimate(model: &str, tokens: Tokens) -> f64 {
+fn rates_for(model: &str) -> Option<&'static (&'static str, [f64; 4])> {
     let name = model
         .rsplit('/')
         .next()
@@ -71,7 +71,7 @@ pub fn estimate(model: &str, tokens: Tokens) -> f64 {
         .trim()
         .to_ascii_lowercase()
         .replace(['.', '_', ' '], "-");
-    let Some((prefix, rates)) = RATES.iter().find(|(prefix, _)| {
+    RATES.iter().find(|(prefix, _)| {
         name.strip_prefix(prefix).is_some_and(|rest| {
             // Permit dated snapshots and deployment aliases, without accidentally
             // billing an unknown generation or variant at its family's base price.
@@ -83,7 +83,15 @@ pub fn estimate(model: &str, tokens: Tokens) -> f64 {
                     "-latest" | "-preview" | "-high" | "-low" | "-medium" | "-xhigh"
                 )
         })
-    }) else {
+    })
+}
+
+pub fn is_priced(model: &str) -> bool {
+    rates_for(model).is_some()
+}
+
+pub fn estimate(model: &str, tokens: Tokens) -> f64 {
+    let Some((prefix, rates)) = rates_for(model) else {
         return 0.0;
     };
     let [input, output, read, write] = if *prefix == "claude-haiku-5-5"
