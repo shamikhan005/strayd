@@ -1,0 +1,191 @@
+use anyhow::Result;
+use rusqlite::params;
+
+use super::Database;
+use crate::ingest::{
+    parser::{ParsedEvent, Usage},
+    pricing,
+};
+
+pub struct SessionSummary {
+    pub session_id: String,
+    pub harness: String,
+    pub location: String,
+    pub model: String,
+    pub total_tokens: i64,
+    pub est_cost_usd: f64,
+}
+
+#[derive(Debug, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct SearchHit {
+    pub session_id: String,
+    pub role: String,
+    pub snippet: String,
+}
+
+impl Database {
+    /// Returns whether this is the first event for the session.
+    pub fn upsert_session(&self, e: &ParsedEvent) -> Result<bool> {
+        let inserted = self.conn.prepare_cached(
+            "INSERT INTO sessions(session_id,harness,parent_session_id,parent_uuid,cwd,repo_root,
+                                  git_branch,model,started_at,last_event_at,last_tool_name,consecutive_errors)
+             VALUES (?1,?2,?3,?4,coalesce(?5,''),?6,?7,?8,?9,?9,?10,?11)
+             ON CONFLICT(session_id) DO NOTHING"
+        )?.execute(params![e.session_id, e.harness, e.parent_session_id, e.parent_uuid, e.cwd,
+            e.repo_root, e.git_branch, e.model, e.timestamp, e.tool, e.errors])?;
+        if inserted != 0 {
+            return Ok(true);
+        }
+        // An older history copy can extend the start without undoing live state.
+        self.conn.prepare_cached(
+            "UPDATE sessions SET
+                started_at = CASE WHEN started_at='' OR (?2<>'' AND ?2<started_at) THEN ?2 ELSE started_at END,
+                parent_session_id = coalesce(?3,parent_session_id),
+                parent_uuid = coalesce(parent_uuid,?4),
+                last_event_at = max(last_event_at,?2),
+                cwd = CASE WHEN ?2='' OR ?2 >= last_event_at OR cwd='' THEN coalesce(?5,cwd) ELSE cwd END,
+                repo_root = CASE WHEN ?5 IS NOT NULL AND (?2='' OR ?2 >= last_event_at OR cwd='') THEN ?6 ELSE repo_root END,
+                git_branch = CASE WHEN ?2='' OR ?2 >= last_event_at OR git_branch IS NULL THEN coalesce(?7,git_branch) ELSE git_branch END,
+                model = CASE WHEN ?2='' OR ?2 >= last_event_at OR model IS NULL THEN coalesce(?8,model) ELSE model END,
+                last_tool_name = CASE WHEN ?2='' OR ?2 >= last_event_at THEN coalesce(?9,last_tool_name) ELSE last_tool_name END,
+                consecutive_errors = CASE WHEN ?2<>'' AND ?2 < last_event_at THEN consecutive_errors
+                    WHEN ?10 THEN ?11 ELSE consecutive_errors + ?11 END
+             WHERE session_id=?1"
+        )?.execute(params![e.session_id,e.timestamp,e.parent_session_id,e.parent_uuid,e.cwd,
+            e.repo_root,e.git_branch,e.model,e.tool,e.reset_errors,e.errors])?;
+        Ok(false)
+    }
+
+    pub fn record_message_usage(&self, e: &ParsedEvent, usage: &Usage) -> Result<()> {
+        let model = match &e.model {
+            Some(model) => model.clone(),
+            None => self
+                .conn
+                .prepare_cached("SELECT coalesce(model,'') FROM sessions WHERE session_id=?1")?
+                .query_row([&e.session_id], |row| row.get(0))?,
+        };
+        let tokens = usage.tokens;
+        let cost = pricing::estimate(&model, tokens);
+        self.conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO message_usage
+             (message_id,session_id,model,input_tokens,output_tokens,cache_read_tokens,
+              cache_creation_tokens,est_cost_usd,recorded_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            )?
+            .execute(params![
+                usage.message_id,
+                e.session_id,
+                model,
+                tokens.input,
+                tokens.output,
+                tokens.cache_read,
+                tokens.cache_creation,
+                cost,
+                e.timestamp
+            ])?;
+        Ok(())
+    }
+
+    pub fn insert_transcript_entry(
+        &self,
+        session: &str,
+        role: &str,
+        text: &str,
+        time: &str,
+    ) -> Result<()> {
+        let content = &text[..text.floor_char_boundary(16 * 1024)];
+        self.conn.prepare_cached(
+            "INSERT INTO transcript_fts (session_id,role,content,recorded_at) VALUES (?1,?2,?3,?4)"
+        )?.execute(params![session,role,content,time])?;
+        Ok(())
+    }
+
+    pub fn list_sessions_summary(&self) -> Result<Vec<SessionSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.session_id,s.harness,coalesce(s.repo_root,s.cwd),coalesce(s.model,''),
+                    coalesce(sum(u.input_tokens+u.output_tokens+u.cache_read_tokens+u.cache_creation_tokens),0),
+                    coalesce(sum(u.est_cost_usd),0.0)
+             FROM sessions s LEFT JOIN message_usage u ON s.session_id=u.session_id
+             GROUP BY s.session_id ORDER BY s.last_event_at DESC,s.session_id"
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SessionSummary {
+                session_id: row.get(0)?,
+                harness: row.get(1)?,
+                location: row.get(2)?,
+                model: row.get(3)?,
+                total_tokens: row.get(4)?,
+                est_cost_usd: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // Exposed for local search callers in later stages.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn search_transcripts(&self, query: &str, limit: u32) -> Result<Vec<SearchHit>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id,role,snippet(transcript_fts,2,'[',']','…',18)
+             FROM transcript_fts WHERE transcript_fts MATCH ?1 ORDER BY rank LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![query, limit], |row| {
+            Ok(SearchHit {
+                session_id: row.get(0)?,
+                role: row.get(1)?,
+                snippet: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn snippets_are_ranked_limited_and_utf8_safe() -> Result<()> {
+        let db = Database::open(Path::new(":memory:"))?;
+        let text = format!("running {}🦀 omitted", "x".repeat(16375));
+        db.insert_transcript_entry("s1", "assistant", &text, "")?;
+        let hits = db.search_transcripts("run", 1)?;
+        assert_eq!(hits[0].session_id, "s1");
+        assert!(hits[0].snippet.contains("[running]"));
+        assert!(db.search_transcripts("omitted", 10)?.is_empty());
+        assert!(db.search_transcripts("run", 0)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn older_events_preserve_latest_state_and_tool_success_resets_errors() -> Result<()> {
+        let db = Database::open(Path::new(":memory:"))?;
+        let mut event = ParsedEvent {
+            session_id: "s".into(),
+            timestamp: "2".into(),
+            model: Some("latest".into()),
+            tool: Some("tool".into()),
+            errors: 1,
+            ..Default::default()
+        };
+        assert!(db.upsert_session(&event)?);
+        event.timestamp = "1".into();
+        event.model = Some("older".into());
+        assert!(!db.upsert_session(&event)?);
+        event.timestamp = "3".into();
+        event.model = None;
+        db.upsert_session(&event)?;
+        let query = "SELECT started_at,last_event_at,model,consecutive_errors FROM sessions";
+        let row: (String, String, String, i64) = db.conn.query_row(query, [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        assert_eq!(row, ("1".into(), "3".into(), "latest".into(), 2));
+        event.reset_errors = true;
+        event.errors = 0;
+        db.upsert_session(&event)?;
+        assert_eq!(db.conn.query_row(query, [], |r| r.get::<_, i64>(3))?, 0);
+        Ok(())
+    }
+}

@@ -1,7 +1,10 @@
 use std::{fs, path::Path};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+mod queries;
+pub use queries::SessionSummary;
 
 pub struct Database {
     conn: Connection,
@@ -13,6 +16,7 @@ pub struct FileOffset {
     pub byte_offset: i64,
     pub file_size: i64,
     pub modified_ms: i64,
+    pub parser_state: String,
 }
 
 impl Database {
@@ -33,14 +37,33 @@ impl Database {
         let tx = conn.transaction()?;
         tx.execute_batch(include_str!("schema.sql"))
             .context("could not apply SQLite schema")?;
+        let has_state: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('file_offsets') WHERE name='parser_state')",
+            [], |row| row.get(0),
+        )?;
+        if !has_state {
+            // Step 2 only logged lines. Replay those files once to populate the index.
+            tx.execute_batch(
+                "ALTER TABLE file_offsets ADD COLUMN parser_state TEXT NOT NULL DEFAULT '{}';
+                 UPDATE file_offsets SET byte_offset = 0;
+                 ALTER TABLE sessions ADD COLUMN parent_uuid TEXT;",
+            )?;
+        }
         tx.commit()?;
         Ok(Self { conn })
+    }
+
+    pub fn begin_batch(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(
+            &self.conn,
+            TransactionBehavior::Immediate,
+        )?)
     }
 
     pub fn get_file_offset(&self, path: &str) -> Result<Option<FileOffset>> {
         self.conn
             .query_row(
-                "SELECT harness, byte_offset, file_size, modified_ms
+                "SELECT harness, byte_offset, file_size, modified_ms, parser_state
                  FROM file_offsets WHERE path = ?1",
                 [path],
                 |row| {
@@ -49,6 +72,7 @@ impl Database {
                         byte_offset: row.get(1)?,
                         file_size: row.get(2)?,
                         modified_ms: row.get(3)?,
+                        parser_state: row.get(4)?,
                     })
                 },
             )
@@ -58,19 +82,21 @@ impl Database {
 
     pub fn upsert_file_offset(&self, path: &str, offset: &FileOffset) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO file_offsets (path, harness, byte_offset, file_size, modified_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO file_offsets (path, harness, byte_offset, file_size, modified_ms, parser_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(path) DO UPDATE SET
                  harness = excluded.harness,
                  byte_offset = excluded.byte_offset,
                  file_size = excluded.file_size,
-                 modified_ms = excluded.modified_ms",
+                 modified_ms = excluded.modified_ms,
+                 parser_state = excluded.parser_state",
             params![
                 path,
                 offset.harness,
                 offset.byte_offset,
                 offset.file_size,
                 offset.modified_ms,
+                offset.parser_state,
             ],
         )?;
         Ok(())
@@ -81,6 +107,31 @@ impl Database {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn old_log_only_checkpoints_are_reset_exactly_once() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("legacy.db");
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(include_str!("schema.sql"))?;
+        conn.execute_batch(
+            "ALTER TABLE file_offsets DROP COLUMN parser_state;
+             ALTER TABLE sessions DROP COLUMN parent_uuid;
+             INSERT INTO file_offsets VALUES ('example','codex',100,100,1);",
+        )?;
+        drop(conn);
+        let db = Database::open(&path)?;
+        let mut offset = db.get_file_offset("example")?.unwrap();
+        assert_eq!(offset.byte_offset, 0);
+        offset.byte_offset = 100;
+        db.upsert_file_offset("example", &offset)?;
+        drop(db);
+        assert_eq!(
+            Database::open(&path)?.get_file_offset("example")?,
+            Some(offset)
+        );
+        Ok(())
+    }
 
     #[test]
     fn enables_wal_normal_sync_and_foreign_keys() -> Result<()> {
@@ -132,6 +183,7 @@ mod tests {
             byte_offset: 32,
             file_size: 64,
             modified_ms: 1000,
+            parser_state: "{}".into(),
         };
         db.upsert_file_offset(log, &initial)?;
         assert_eq!(db.get_file_offset(log)?, Some(initial));
@@ -141,6 +193,7 @@ mod tests {
             byte_offset: 80,
             file_size: 96,
             modified_ms: 2000,
+            parser_state: "{}".into(),
         };
         db.upsert_file_offset(log, &updated)?;
         drop(db);

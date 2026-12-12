@@ -8,30 +8,60 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
-use tokio::sync::mpsc::Sender;
 use walkdir::WalkDir;
 
 use crate::config::Config;
-use crate::db::{Database, FileOffset};
+use crate::db::{Database, FileOffset, SessionSummary};
 
-pub struct RawLogLine {
-    pub path: PathBuf,
-    pub harness: String,
-    pub line: String,
+mod claude;
+mod codex;
+pub mod parser;
+pub mod pricing;
+
+pub struct RawLogLine<'a> {
+    pub harness: &'a str,
+    pub line: &'a str,
 }
 
 pub struct Tailer {
     db: Database,
-    lines: Sender<RawLogLine>,
+    stop: Arc<AtomicBool>,
+    repos: parser::RepoCache,
+    live: bool,
 }
 
 impl Tailer {
-    pub fn new(db: Database, lines: Sender<RawLogLine>) -> Self {
-        Self { db, lines }
+    pub fn new(db: Database, stop: Arc<AtomicBool>) -> Self {
+        Self {
+            db,
+            stop,
+            repos: parser::RepoCache::default(),
+            live: false,
+        }
     }
 
-    /// Run on a blocking worker. Closing the line receiver stops scans and live reads.
-    pub fn run(self, config: &Config) -> Result<()> {
+    fn roots(config: &Config) -> Result<Vec<(PathBuf, &'static str)>> {
+        let mut roots = Vec::new();
+        for (dir, harness) in [
+            (&config.claude_projects_dir, "claude"),
+            (&config.codex_sessions_dir, "codex"),
+        ] {
+            if dir.is_dir() {
+                roots.push((std::path::absolute(dir)?, harness));
+            } else {
+                tracing::warn!(path = %dir.display(), "Log directory unavailable, skipping");
+            }
+        }
+        Ok(roots)
+    }
+
+    pub fn summary(mut self, config: &Config) -> Result<Vec<SessionSummary>> {
+        self.scan_roots(&Self::roots(config)?);
+        self.db.list_sessions_summary()
+    }
+
+    /// Scan and index on the same blocking worker, in file order.
+    pub fn run(mut self, config: &Config) -> Result<()> {
         let (events, pending) = mpsc::sync_channel(256);
         let rescan = Arc::new(AtomicBool::new(false));
         let overflow = Arc::clone(&rescan);
@@ -54,25 +84,28 @@ impl Tailer {
             notify::Config::default().with_follow_symlinks(false),
         )?;
 
-        let mut roots = Vec::new();
-        for (dir, harness) in [
-            (&config.claude_projects_dir, "claude"),
-            (&config.codex_sessions_dir, "codex"),
-        ] {
-            if !dir.is_dir() {
-                tracing::warn!(path = %dir.display(), "Log directory unavailable, skipping");
-                continue;
-            }
-            let root = std::path::absolute(dir)?;
-            if let Err(error) = watcher.watch(&root, RecursiveMode::Recursive) {
+        let roots = Self::roots(config)?;
+        for (root, _) in &roots {
+            if let Err(error) = watcher.watch(root, RecursiveMode::Recursive) {
                 tracing::warn!(path = %root.display(), %error, "Could not watch log directory");
             }
-            roots.push((root, harness));
         }
 
         // Register both watches before scanning so writes during startup are queued.
         self.scan_roots(&roots);
-        while !self.lines.is_closed() {
+        if !self.stop.load(Ordering::Acquire) {
+            let rows = self.db.list_sessions_summary()?;
+            let tokens: i64 = rows.iter().map(|r| r.total_tokens).sum();
+            let cost: f64 = rows.iter().map(|r| r.est_cost_usd).sum();
+            tracing::info!(
+                sessions = rows.len(),
+                tokens,
+                est_usd = format_args!("{cost:.4}"),
+                "Startup scan complete"
+            );
+            self.live = true;
+        }
+        while !self.stop.load(Ordering::Acquire) {
             if rescan.swap(false, Ordering::AcqRel) {
                 self.scan_roots(&roots);
             }
@@ -85,15 +118,15 @@ impl Tailer {
         Ok(())
     }
 
-    fn scan_roots(&self, roots: &[(PathBuf, &str)]) {
+    fn scan_roots(&mut self, roots: &[(PathBuf, &str)]) {
         for (root, harness) in roots {
             self.scan(root, harness);
         }
     }
 
-    fn scan(&self, root: &Path, harness: &str) {
+    fn scan(&mut self, root: &Path, harness: &str) {
         for entry in WalkDir::new(root) {
-            if self.lines.is_closed() {
+            if self.stop.load(Ordering::Acquire) {
                 break;
             }
             match entry {
@@ -104,7 +137,7 @@ impl Tailer {
         }
     }
 
-    fn handle_event(&self, roots: &[(PathBuf, &str)], event: Event) {
+    fn handle_event(&mut self, roots: &[(PathBuf, &str)], event: Event) {
         for path in event.paths {
             let Some((_, harness)) = roots.iter().find(|(root, _)| path.starts_with(root)) else {
                 continue;
@@ -127,7 +160,7 @@ impl Tailer {
         }
     }
 
-    fn process(&self, path: &Path, harness: &str) {
+    fn process(&mut self, path: &Path, harness: &str) {
         if path.extension().is_some_and(|ext| ext == "jsonl")
             && let Err(error) = self.tail_file(path, harness)
         {
@@ -135,85 +168,118 @@ impl Tailer {
         }
     }
 
-    fn tail_file(&self, path: &Path, harness: &str) -> Result<()> {
+    fn tail_file(&mut self, path: &Path, harness: &str) -> Result<()> {
         let key = path.to_str().context("log path is not valid UTF-8")?;
-        let mut file = File::open(path)?;
+        let file = File::open(path)?;
         let metadata = file.metadata()?;
         let size = i64::try_from(metadata.len())?;
-        let saved = self.db.get_file_offset(key)?;
-        let start = saved.as_ref().map_or(0, |row| row.byte_offset);
-        let mut offset = FileOffset {
-            harness: harness.to_owned(),
-            byte_offset: if (0..=size).contains(&start) {
-                start
-            } else {
-                0
-            },
-            file_size: size,
-            modified_ms: DateTime::<Utc>::from(metadata.modified()?).timestamp_millis(),
-        };
-        if offset.byte_offset == size && saved.as_ref() == Some(&offset) {
+        let modified_ms = DateTime::<Utc>::from(metadata.modified()?).timestamp_millis();
+        if self.db.get_file_offset(key)?.is_some_and(|saved| {
+            saved.harness == harness
+                && saved.byte_offset == size
+                && saved.modified_ms == modified_ms
+        }) {
             return Ok(());
         }
-
-        // Cap the read at this snapshot. Later writes are handled by queued events.
-        let start = u64::try_from(offset.byte_offset)?;
-        file.seek(SeekFrom::Start(start))?;
-        let mut reader = BufReader::new(file.take(metadata.len() - start));
+        // A second scanner (e.g. --summary) can advance the offset between
+        // transactions. Read each batch from the latest committed checkpoint.
+        let mut reader = BufReader::new(file);
         let mut bytes = Vec::new();
-        let mut checkpoint = offset.byte_offset;
-        while !self.lines.is_closed() {
-            bytes.clear();
-            let count = match reader.read_until(b'\n', &mut bytes) {
-                Ok(count) => count,
-                Err(error) => {
-                    self.db.upsert_file_offset(key, &offset)?;
-                    return Err(error.into());
+        while !self.stop.load(Ordering::Acquire) {
+            let batch = self.db.begin_batch()?;
+            let mut offset = self
+                .db
+                .get_file_offset(key)?
+                .filter(|row| row.harness == harness && row.byte_offset >= 0)
+                .unwrap_or_else(|| FileOffset {
+                    harness: harness.to_owned(),
+                    byte_offset: 0,
+                    file_size: size,
+                    modified_ms,
+                    parser_state: "{}".into(),
+                });
+            if offset.byte_offset > size {
+                if reader.get_ref().metadata()?.len() > metadata.len() {
+                    // Another scan has already read beyond this snapshot.
+                    break;
                 }
-            };
-            if bytes.last() != Some(&b'\n') {
-                // Leave any incomplete bytes on disk, including split UTF-8 characters.
+                offset.byte_offset = 0;
+                offset.parser_state = "{}".into();
+            }
+            offset.file_size = size;
+            offset.modified_ms = modified_ms;
+            let mut state: codex::State = serde_json::from_str(&offset.parser_state)?;
+            let start = u64::try_from(offset.byte_offset)?;
+            reader.seek(SeekFrom::Start(start))?;
+            let mut chunk = reader.by_ref().take(metadata.len() - start);
+            let mut finished = false;
+            while !self.stop.load(Ordering::Acquire) {
+                bytes.clear();
+                let count = chunk.read_until(b'\n', &mut bytes)?;
+                if bytes.last() != Some(&b'\n') {
+                    // Keep incomplete bytes on disk, including split UTF-8 characters.
+                    finished = true;
+                    break;
+                }
+                let line = String::from_utf8_lossy(&bytes);
+                let raw = RawLogLine {
+                    harness,
+                    line: line.trim_end_matches(['\r', '\n']),
+                };
+                if !raw.line.trim().is_empty()
+                    && let Some(event) = parser::parse(raw, &mut state, &mut self.repos)
+                {
+                    Self::persist(&self.db, &event, self.live)?;
+                }
+                offset.byte_offset += i64::try_from(count)?;
+                if offset.byte_offset - start as i64 >= 256 * 1024 {
+                    break;
+                }
+            }
+            offset.parser_state = serde_json::to_string(&state)?;
+            self.db.upsert_file_offset(key, &offset)?;
+            batch.commit()?;
+            if finished || offset.byte_offset == size {
                 break;
-            }
-            bytes.pop();
-            if bytes.last() == Some(&b'\r') {
-                bytes.pop();
-            }
-            let line = String::from_utf8_lossy(&bytes);
-            if !line.trim().is_empty()
-                && self
-                    .lines
-                    .blocking_send(RawLogLine {
-                        path: path.to_owned(),
-                        harness: harness.to_owned(),
-                        line: line.into_owned(),
-                    })
-                    .is_err()
-            {
-                break;
-            }
-            offset.byte_offset += i64::try_from(count)?;
-            if offset.byte_offset - checkpoint >= 256 * 1024 {
-                self.db.upsert_file_offset(key, &offset)?;
-                checkpoint = offset.byte_offset;
             }
         }
-        self.db.upsert_file_offset(key, &offset)
+        Ok(())
+    }
+
+    fn persist(db: &Database, event: &parser::ParsedEvent, live: bool) -> Result<()> {
+        let harness = event.harness;
+        let new = db.upsert_session(event)?;
+        if let Some(usage) = &event.usage {
+            db.record_message_usage(event, usage)?;
+        }
+        for (role, text) in &event.entries {
+            db.insert_transcript_entry(&event.session_id, role, text, &event.timestamp)?;
+        }
+        if live && new {
+            tracing::info!(harness, session = %event.session_id, "New session");
+        }
+        if live && event.had_tool_error {
+            tracing::info!(harness, session = %event.session_id, "Tool error");
+        }
+
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
+    use serde_json::json;
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use tempfile::tempdir;
-    use tokio::sync::mpsc::{Receiver, channel, error::TryRecvError};
 
-    fn setup(root: &Path) -> Result<(Tailer, Receiver<RawLogLine>)> {
-        let (tx, rx) = channel(8);
-        let db = Database::open(&root.join("strayd.db"))?;
-        Ok((Tailer::new(db, tx), rx))
+    fn setup(root: &Path) -> Result<Tailer> {
+        Ok(Tailer::new(
+            Database::open(&root.join("strayd.db"))?,
+            Arc::default(),
+        ))
     }
 
     fn append(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -231,33 +297,38 @@ mod tests {
             .context("missing offset")
     }
 
+    fn user(text: &str) -> String {
+        format!(
+            "{}\n",
+            json!({"type":"user","sessionId":"a","message":{"content":text}})
+        )
+    }
+
     #[test]
     fn append_two_lines_and_repeat_modify_without_duplicates() -> Result<()> {
         let temp = tempdir()?;
-        let (tailer, mut rx) = setup(temp.path())?;
+        let mut tailer = setup(temp.path())?;
         let path = temp.path().join("log.jsonl");
         File::create(&path)?;
         tailer.tail_file(&path, "claude")?;
-        let data = "one\r\n\n \t\r\n  twø  \n";
+        let data = format!("{}\r\n\n \t\r\n{}", user("one").trim_end(), user("twø"));
         append(&path, data.as_bytes())?;
         let roots = [(temp.path().to_owned(), "claude")];
         for _ in 0..3 {
-            let event = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.clone());
-            tailer.handle_event(&roots, event);
+            tailer.handle_event(
+                &roots,
+                Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.clone()),
+            );
         }
-        for expected in ["one", "  twø  "] {
-            let line = rx.try_recv()?;
-            assert_eq!(line.path, path);
-            assert_eq!(line.harness, "claude");
-            assert_eq!(line.line, expected);
-        }
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(tailer.db.search_transcripts("one OR twø", 10)?.len(), 2);
         let saved = offset(&tailer, &path)?;
         assert_eq!(saved.harness, "claude");
         assert_eq!(saved.byte_offset, data.len() as i64);
         assert_eq!(saved.file_size, data.len() as i64);
-        let modified = DateTime::<Utc>::from(path.metadata()?.modified()?).timestamp_millis();
-        assert_eq!(saved.modified_ms, modified);
+        assert_eq!(
+            saved.modified_ms,
+            DateTime::<Utc>::from(path.metadata()?.modified()?).timestamp_millis()
+        );
         Ok(())
     }
 
@@ -268,111 +339,88 @@ mod tests {
         let nested = root.join("2026/12/12");
         fs::create_dir_all(&nested)?;
         let path = nested.join("session.jsonl");
-        fs::write(&path, "first\nsecond\n")?;
-        fs::write(nested.join("ignored.json"), "ignore me\n")?;
-        {
-            let (tailer, mut rx) = setup(temp.path())?;
-            tailer.scan(&root, "codex");
-            assert_eq!(rx.try_recv()?.line, "first");
-            assert_eq!(rx.try_recv()?.line, "second");
-            assert!(rx.is_empty());
-        }
-        let (tailer, mut rx) = setup(temp.path())?;
-        tailer.scan(&root, "codex");
-        assert!(rx.is_empty());
-        append(&path, b"third\n")?;
-        tailer.scan(&root, "codex");
-        let line = rx.try_recv()?;
-        assert_eq!(line.harness, "codex");
-        assert_eq!(line.line, "third");
-        assert!(rx.is_empty());
+        fs::write(&path, user("first") + &user("second"))?;
+        fs::write(nested.join("ignored.json"), user("ignored"))?;
+        setup(temp.path())?.scan(&root, "claude");
+        let mut tailer = setup(temp.path())?;
+        tailer.scan(&root, "claude");
+        append(&path, user("third").as_bytes())?;
+        tailer.scan(&root, "claude");
+        let hits = tailer
+            .db
+            .search_transcripts("first OR second OR third OR ignored", 10)?;
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().any(|h| h.snippet.contains("third")));
         Ok(())
     }
 
     #[test]
     fn partial_utf8_and_crlf_stay_on_disk_until_complete() -> Result<()> {
         let temp = tempdir()?;
-        let (tailer, mut rx) = setup(temp.path())?;
+        let mut tailer = setup(temp.path())?;
         let path = temp.path().join("session.jsonl");
-        fs::write(&path, b"caf\xc3")?;
-        tailer.tail_file(&path, "codex")?;
-        assert!(rx.is_empty());
+        let data = user("café").replace('\n', "\r\n");
+        let split = data.find('é').unwrap() + 1;
+        fs::write(&path, &data.as_bytes()[..split])?;
+        tailer.tail_file(&path, "claude")?;
         let saved = offset(&tailer, &path)?;
-        assert_eq!((saved.byte_offset, saved.file_size), (0, 4));
-
-        append(&path, b"\xa9\r")?;
-        tailer.tail_file(&path, "codex")?;
-        assert!(rx.is_empty());
+        assert_eq!((saved.byte_offset, saved.file_size), (0, split as i64));
+        append(&path, &data.as_bytes()[split..data.len() - 1])?;
+        tailer.tail_file(&path, "claude")?;
+        assert_eq!(offset(&tailer, &path)?.byte_offset, 0);
         append(&path, b"\npart")?;
-        tailer.tail_file(&path, "codex")?;
-        assert_eq!(rx.try_recv()?.line, "café");
-        assert!(rx.is_empty());
-        let saved = offset(&tailer, &path)?;
-        assert_eq!((saved.byte_offset, saved.file_size), (7, 11));
-
+        tailer.tail_file(&path, "claude")?;
+        assert_eq!(
+            tailer.db.search_transcripts("café", 10)?[0].snippet,
+            "[café]"
+        );
+        assert_eq!(offset(&tailer, &path)?.byte_offset, data.len() as i64);
         append(&path, b"ial\n")?;
-        tailer.tail_file(&path, "codex")?;
-        assert_eq!(rx.try_recv()?.line, "partial");
-        assert!(rx.is_empty());
+        tailer.tail_file(&path, "claude")?;
+        assert_eq!(offset(&tailer, &path)?.byte_offset, data.len() as i64 + 8);
         Ok(())
     }
 
     #[test]
     fn truncation_resets_the_offset_even_when_the_file_is_empty() -> Result<()> {
         let temp = tempdir()?;
-        let (tailer, mut rx) = setup(temp.path())?;
+        let mut tailer = setup(temp.path())?;
         let path = temp.path().join("session.jsonl");
-        fs::write(&path, "original long line\n")?;
-        tailer.tail_file(&path, "claude")?;
-        assert_eq!(rx.try_recv()?.line, "original long line");
-        fs::write(&path, "new\n")?;
-        tailer.tail_file(&path, "claude")?;
-        assert_eq!(rx.try_recv()?.line, "new");
-        assert_eq!(offset(&tailer, &path)?.byte_offset, 4);
-        fs::write(&path, "")?;
-        tailer.tail_file(&path, "claude")?;
-        assert_eq!(offset(&tailer, &path)?.byte_offset, 0);
-        assert!(rx.is_empty());
+        for content in [user("original long line"), user("new"), String::new()] {
+            fs::write(&path, &content)?;
+            tailer.tail_file(&path, "claude")?;
+            assert_eq!(offset(&tailer, &path)?.byte_offset, content.len() as i64);
+        }
+        assert_eq!(tailer.db.search_transcripts("new", 2)?.len(), 1);
         Ok(())
     }
 
-    #[tokio::test]
-    async fn shutdown_does_not_advance_past_undelivered_lines() -> Result<()> {
+    #[test]
+    fn shutdown_and_failed_insert_never_checkpoint_unindexed_lines() -> Result<()> {
         let temp = tempdir()?;
-        let path = temp.path().join("log.jsonl");
-        fs::write(&path, "first\nsecond\n")?;
-        let db = Database::open(&temp.path().join("strayd.db"))?;
-        let (tx, mut rx) = channel(1);
-        let log = path.clone();
-        let worker =
-            tokio::task::spawn_blocking(move || Tailer::new(db, tx).tail_file(&log, "claude"));
-        // Wait for the first line to occupy the only slot without freeing that slot.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while rx.is_empty() && !rx.is_closed() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
-        rx.close();
-        worker.await??;
-        assert_eq!(rx.try_recv()?.line, "first");
-        assert!(rx.is_empty());
-        let (tailer, mut resumed) = setup(temp.path())?;
-        assert_eq!(offset(&tailer, &path)?.byte_offset, 6);
-        tokio::task::spawn_blocking(move || tailer.tail_file(&path, "claude")).await??;
-        assert_eq!(resumed.try_recv()?.line, "second");
-        assert!(resumed.is_empty());
+        let mut tailer = setup(temp.path())?;
+        let path = temp.path().join("session.jsonl");
+        fs::write(&path, user("first"))?;
+        tailer.tail_file(&path, "claude")?;
+        let saved = offset(&tailer, &path)?;
+        append(&path, user("second").as_bytes())?;
+        tailer.stop.store(true, Ordering::Release);
+        tailer.tail_file(&path, "claude")?;
+        assert_eq!(offset(&tailer, &path)?.byte_offset, saved.byte_offset);
+        let conn = Connection::open(temp.path().join("strayd.db"))?;
+        conn.execute_batch("CREATE TRIGGER fail BEFORE UPDATE ON file_offsets BEGIN SELECT RAISE(ABORT,'test'); END;")?;
+        let mut resumed = setup(temp.path())?;
+        assert!(resumed.tail_file(&path, "claude").is_err());
+        assert!(resumed.db.search_transcripts("second", 2)?.is_empty());
+        assert_eq!(offset(&resumed, &path)?.byte_offset, saved.byte_offset);
+        conn.execute_batch("DROP TRIGGER fail;")?;
+        resumed.tail_file(&path, "claude")?;
+        assert_eq!(resumed.db.search_transcripts("second", 2)?.len(), 1);
         Ok(())
     }
 
-    async fn receive(rx: &mut Receiver<RawLogLine>) -> Result<RawLogLine> {
-        tokio::time::timeout(Duration::from_secs(8), rx.recv())
-            .await?
-            .context("worker stopped")
-    }
-
-    #[tokio::test]
-    async fn live_watches_cover_both_roots_and_stop_when_receiver_closes() -> Result<()> {
+    #[test]
+    fn live_watches_cover_both_roots_and_stop_on_shutdown() -> Result<()> {
         let temp = tempdir()?;
         let config = Config {
             claude_projects_dir: temp.path().join("projects"),
@@ -384,25 +432,153 @@ mod tests {
         fs::create_dir_all(&config.codex_sessions_dir)?;
         let claude = project.join("log.jsonl");
         let codex = config.codex_sessions_dir.join("new.jsonl");
-        fs::write(&claude, "ready\n")?;
-        let (tailer, mut rx) = setup(temp.path())?;
-        let worker = tokio::task::spawn_blocking(move || tailer.run(&config));
-        assert_eq!(receive(&mut rx).await?.line, "ready");
-        append(&claude, b"appended\n")?;
-        let line = receive(&mut rx).await?;
+        fs::write(&claude, user("ready"))?;
+        let tailer = setup(temp.path())?;
+        let db = Database::open(&config.db_path)?;
+        let stop = tailer.stop.clone();
+        let worker = std::thread::spawn(move || tailer.run(&config));
+        let wait = |text| -> Result<()> {
+            for _ in 0..200 {
+                if !db.search_transcripts(text, 1)?.is_empty() {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            anyhow::bail!("watch timeout");
+        };
+        let result = (|| -> Result<()> {
+            wait("ready")?;
+            append(&claude, user("appended").as_bytes())?;
+            wait("appended")?;
+            fs::write(
+                &codex,
+                r#"{"type":"session_meta","payload":{"id":"s"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"created"}}
+"#,
+            )?;
+            wait("created")
+        })();
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap()?;
+        result
+    }
+
+    #[test]
+    fn claude_split_message_is_billed_once_even_across_history_copies() -> Result<()> {
+        let temp = tempdir()?;
+        let mut tailer = setup(temp.path())?;
+        let path = temp.path().join("session.jsonl");
+        let mut data = String::new();
+        for block in [
+            json!({"type":"thinking","thinking":"hidden"}),
+            json!({"type":"tool_use","name":"example_tool"}),
+            json!({"type":"text","text":"sunflower"}),
+        ] {
+            let row = json!({
+                "sessionId":"s","type":"assistant","gitBranch":"demo","cwd":"demo",
+                "timestamp":"2026-01-01T00:00:00Z","message":{
+                    "id":"shared","model":"claude-sonnet-4-6","content":[block],
+                    "usage":{"input_tokens":100,"output_tokens":5,"cache_read_input_tokens":20,"cache_creation_input_tokens":10}
+                }
+            });
+            data.push_str(&format!("{row}\n"));
+        }
+        fs::write(&path, &data)?;
+        tailer.tail_file(&path, "claude")?;
+        let rows = tailer.db.list_sessions_summary()?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].total_tokens, 135);
+        assert!((rows[0].est_cost_usd - 0.0004185).abs() < 1e-12);
+        assert_eq!(tailer.db.search_transcripts("sunflower", 10)?.len(), 1);
+        assert!(tailer.db.search_transcripts("hidden", 10)?.is_empty());
+        let copy = temp.path().join("copy.jsonl");
+        fs::write(&copy, data.replace("\"s\"", "\"resumed\""))?;
+        tailer.tail_file(&copy, "claude")?;
+        let conn = Connection::open(temp.path().join("strayd.db"))?;
         assert_eq!(
-            (line.harness.as_str(), line.line.as_str()),
-            ("claude", "appended")
+            conn.query_row("SELECT count(*) FROM message_usage", [], |r| r
+                .get::<_, i64>(0))?,
+            1
         );
-        fs::write(&codex, "created\n")?;
-        let line = receive(&mut rx).await?;
         assert_eq!(
-            (line.harness.as_str(), line.line.as_str()),
-            ("codex", "created")
+            conn.query_row(
+                "SELECT last_tool_name FROM sessions WHERE session_id='s'",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "example_tool"
         );
-        rx.close();
-        worker.await??;
-        assert!(rx.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn codex_rollout_deduplicates_both_streams_and_resumes_context() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("session.jsonl");
+        let data = r#"{"type":"session_meta","payload":{"id":"c","cwd":"demo","git":{"branch":"test-branch"},"timestamp":"2026-01-01T00:00:00Z"}}
+{"type":"turn_context","payload":{"model":"gpt-5.3-codex","turn_id":"t"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"violet"}]}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":110},"last_token_usage":{"input_tokens":100,"cached_input_tokens":40,"cache_write_input_tokens":10,"output_tokens":10,"reasoning_output_tokens":6}}}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":110},"last_token_usage":{"input_tokens":100,"output_tokens":10}}}}
+{"type":"token_usage_record","payload":{"model":"gpt-5.3-codex","thread_token_usage":{"total_tokens":110},"usage":{"input_tokens":100,"output_tokens":10}}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"amethyst"}]}}
+"#;
+        fs::write(&path, data)?;
+        setup(temp.path())?.tail_file(&path, "codex")?;
+        let mut tailer = setup(temp.path())?;
+        let rows = tailer.db.list_sessions_summary()?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].total_tokens, 110);
+        assert_eq!(rows[0].model, "gpt-5.3-codex");
+        assert_eq!(rows[0].location, "demo");
+        assert!((rows[0].est_cost_usd - 0.000252).abs() < 1e-12);
+        let hits = tailer.db.search_transcripts("violet OR amethyst", 10)?;
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.session_id == "c"));
+        append(&path,br#"{"type":"token_usage_record","payload":{"thread_token_usage":{"total_tokens":130},"usage":{"input_tokens":15,"output_tokens":5}}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":130},"last_token_usage":{"input_tokens":15,"output_tokens":5}}}}
+"#)?;
+        tailer.tail_file(&path, "codex")?;
+        assert_eq!(tailer.db.list_sessions_summary()?[0].total_tokens, 130);
+        let conn = Connection::open(temp.path().join("strayd.db"))?;
+        assert_eq!(
+            conn.query_row("SELECT git_branch FROM sessions", [], |r| r
+                .get::<_, String>(0))?,
+            "test-branch"
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM message_usage", [], |r| r
+                .get::<_, i64>(0))?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_and_unrecognized_rows_do_not_stop_ingestion() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("broken.jsonl");
+        let mut tailer = setup(temp.path())?;
+        fs::write(
+            &path,
+            r#"{"type":"session_meta","payload":{"id":"s"}}
+{bad
+null
+{"type":"future","payload":42}
+{"type":"event_msg","payload":{"type":"future"}}
+{"type":"event_msg","payload":{"type":"token_count","info":null}}
+{"type":"event_msg","payload":{"type":"agent_message","message":"survived","future":123}}
+"#,
+        )?;
+        tailer.tail_file(&path, "codex")?;
+        let path = temp.path().join("other.jsonl");
+        fs::write(
+            &path,
+            format!("bad\nnull\n{{\"type\":\"future\"}}\n{}", user("survived")),
+        )?;
+        tailer.tail_file(&path, "claude")?;
+        assert_eq!(tailer.db.search_transcripts("survived", 10)?.len(), 2);
+        assert_eq!(tailer.db.list_sessions_summary()?.len(), 2);
         Ok(())
     }
 }

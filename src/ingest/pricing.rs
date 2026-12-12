@@ -1,0 +1,130 @@
+use super::parser::Tokens;
+
+// Standard USD per million: uncached input, output, cache read, cache write.
+// Assume 5m Claude / 30m OpenAI writes where the log omits retention.
+// https://platform.claude.com/docs/en/about-claude/pricing
+// https://developers.openai.com/api/docs/pricing and individual model pages.
+// More specific variants precede their families.
+const RATES: &[(&str, [f64; 4])] = &[
+    ("claude-opus-5-5", [4., 20., 0.2, 5.]),
+    ("claude-opus-5", [5., 25., 0.5, 6.25]),
+    ("claude-opus-4-8", [5., 25., 0.5, 6.25]),
+    ("claude-opus-4-7", [5., 25., 0.5, 6.25]),
+    ("claude-opus-4-6", [5., 25., 0.5, 6.25]),
+    ("claude-opus-4-5", [5., 25., 0.5, 6.25]),
+    ("claude-opus-4-1", [15., 75., 1.5, 18.75]),
+    ("claude-opus-4", [15., 75., 1.5, 18.75]),
+    ("claude-3-opus", [15., 75., 1.5, 18.75]),
+    ("claude-sonnet-5-5", [2., 10., 0.1, 2.5]),
+    ("claude-sonnet-5", [2., 10., 0.2, 2.5]),
+    ("claude-sonnet-4-6", [3., 15., 0.3, 3.75]),
+    ("claude-sonnet-4-5", [3., 15., 0.3, 3.75]),
+    ("claude-sonnet-4", [3., 15., 0.3, 3.75]),
+    ("claude-3-7-sonnet", [3., 15., 0.3, 3.75]),
+    ("claude-3-5-sonnet", [3., 15., 0.3, 3.75]),
+    ("claude-3-sonnet", [3., 15., 0.3, 3.75]),
+    ("claude-haiku-5-5", [0.1, 0.5, 0.01, 0.125]),
+    ("claude-haiku-4-5", [1., 5., 0.1, 1.25]),
+    ("claude-3-5-haiku", [0.8, 4., 0.08, 1.]),
+    ("claude-3-haiku", [0.25, 1.25, 0.025, 0.3125]),
+    ("gpt-6-3-astra", [8., 40., 0.4, 10.]),
+    ("gpt-6-2-astra", [8., 40., 0.4, 10.]),
+    ("gpt-6-2-sol", [2., 10., 0.1, 2.5]),
+    ("gpt-6-1-sol", [2., 10., 0.1, 2.5]),
+    ("gpt-6-1-terra", [1., 5., 0.05, 1.25]),
+    ("gpt-6-astra", [10., 50., 1., 12.5]),
+    ("gpt-6-sol", [2., 10., 0.2, 2.5]),
+    ("gpt-6-luna", [0.1, 0.5, 0.01, 0.125]),
+    ("gpt-5-5-pro", [30., 180., 0., 0.]),
+    ("gpt-5-5", [5., 30., 0.5, 5.]),
+    ("gpt-5-4-mini", [0.75, 4.5, 0.075, 0.75]),
+    ("gpt-5-4-nano", [0.2, 1.25, 0.02, 0.2]),
+    ("gpt-5-4-pro", [30., 180., 0., 0.]),
+    ("gpt-5-4", [2.5, 15., 0.25, 2.5]),
+    ("gpt-5-3-codex", [1.75, 14., 0.175, 1.75]),
+    ("gpt-5-2-pro", [21., 168., 0., 0.]),
+    ("gpt-5-2-codex", [1.75, 14., 0.175, 1.75]),
+    ("gpt-5-2", [1.75, 14., 0.175, 1.75]),
+    ("gpt-5-1-codex-mini", [0.25, 2., 0.025, 0.25]),
+    ("gpt-5-1-codex-max", [1.25, 10., 0.125, 1.25]),
+    ("gpt-5-1-codex", [1.25, 10., 0.125, 1.25]),
+    ("gpt-5-1", [1.25, 10., 0.125, 1.25]),
+    ("gpt-5-codex", [1.25, 10., 0.125, 1.25]),
+    ("gpt-5-mini", [0.25, 2., 0.025, 0.25]),
+    ("gpt-5-nano", [0.05, 0.4, 0.005, 0.05]),
+    ("gpt-5-pro", [15., 120., 0., 0.]),
+    ("gpt-5", [1.25, 10., 0.125, 1.25]),
+    ("codex-mini", [1.5, 6., 0.375, 1.5]),
+    ("gpt-4-1-mini", [0.4, 1.6, 0.1, 0.4]),
+    ("gpt-4-1", [2., 8., 0.5, 2.]),
+    ("gpt-4o-mini", [0.15, 0.6, 0.075, 0.15]),
+    ("gpt-4o", [2.5, 10., 1.25, 2.5]),
+    ("o3", [2., 8., 0.5, 2.]),
+    ("o4-mini", [1.1, 4.4, 0.275, 1.1]),
+];
+
+pub fn estimate(model: &str, tokens: Tokens) -> f64 {
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['.', '_', ' '], "-");
+    let Some((prefix, rates)) = RATES.iter().find(|(prefix, _)| {
+        name.strip_prefix(prefix).is_some_and(|rest| {
+            // Permit dated snapshots and deployment aliases, without accidentally
+            // billing an unknown generation or variant at its family's base price.
+            rest.is_empty()
+                || rest.starts_with([':', '[', '@'])
+                || rest.starts_with("-20")
+                || matches!(
+                    rest,
+                    "-latest" | "-preview" | "-high" | "-low" | "-medium" | "-xhigh"
+                )
+        })
+    }) else {
+        return 0.0;
+    };
+    let [input, output, read, write] = if *prefix == "claude-haiku-5-5"
+        && tokens.input + tokens.cache_read + tokens.cache_creation > 100_000
+    {
+        [0.5, 2.5, 0.05, 0.625]
+    } else {
+        *rates
+    };
+    (tokens.input as f64 * input
+        + tokens.output as f64 * output
+        + tokens.cache_read as f64 * read
+        + tokens.cache_creation as f64 * write)
+        / 1_000_000.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_specific_prefixes_and_unknowns() {
+        let all = Tokens {
+            input: 1_000_000,
+            output: 1_000_000,
+            cache_read: 1_000_000,
+            cache_creation: 1_000_000,
+        };
+        assert_eq!(estimate(" Anthropic/Claude_Opus_4.5-20251101 ", all), 36.75);
+        assert_eq!(estimate("claude-sonnet-4-6", all), 22.05);
+        assert_eq!(estimate("gpt-5.1-codex-mini", all), 2.525);
+        assert_eq!(estimate("gpt-6.3-astra", all), 58.4);
+        for model in [
+            "",
+            "unknown",
+            "gpt-50",
+            "gpt-5.9",
+            "gpt-5-unknown",
+            "claude-sonnet-400",
+        ] {
+            assert_eq!(estimate(model, all), 0.);
+        }
+    }
+}

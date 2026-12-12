@@ -3,12 +3,14 @@ CREATE TABLE IF NOT EXISTS file_offsets (
     harness TEXT NOT NULL,
     byte_offset INTEGER NOT NULL DEFAULT 0,
     file_size INTEGER NOT NULL DEFAULT 0,
-    modified_ms INTEGER NOT NULL DEFAULT 0
+    modified_ms INTEGER NOT NULL DEFAULT 0,
+    parser_state TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
     parent_session_id TEXT,
+    parent_uuid TEXT,
     harness TEXT NOT NULL,
     cwd TEXT NOT NULL,
     repo_root TEXT,
@@ -32,6 +34,8 @@ CREATE TABLE IF NOT EXISTS message_usage (
     est_cost_usd REAL NOT NULL DEFAULT 0.0,
     recorded_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS usage_by_session ON message_usage(session_id);
 
 CREATE TABLE IF NOT EXISTS orphan_processes (
     pid INTEGER NOT NULL,
