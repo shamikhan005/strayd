@@ -41,7 +41,8 @@ async fn main() -> Result<()> {
         .map(|arg| arg.to_str().context("invalid argument"))
         .collect::<Result<Vec<_>>>()?;
     let no_web = args.contains(&"--no-web");
-    args.retain(|arg| *arg != "--no-web");
+    let wsl = args.contains(&"--wsl");
+    args.retain(|arg| !matches!(*arg, "--no-web" | "--wsl"));
     let mut port = None;
     if let Some(i) = args.iter().position(|arg| *arg == "--port") {
         port = Some(
@@ -51,6 +52,9 @@ async fn main() -> Result<()> {
                 .context("invalid --port")?,
         );
         args.drain(i..=i + 1);
+    }
+    if wsl && !matches!(args.as_slice(), [] | ["--orphans"]) {
+        anyhow::bail!("--wsl is read-only and only available for daemon or --orphans scans");
     }
     match args.as_slice() {
         ["--reap", pid, "--start-time", start] => {
@@ -62,7 +66,7 @@ async fn main() -> Result<()> {
         }
         ["--orphans"] => {
             let db = Database::open(&Config::load()?.db_path)?;
-            scan_orphans(&mut Scanner::new()?, &db, false)?;
+            let (_, db) = scan_orphans(Scanner::new(wsl)?, db, false).await?;
             print_orphans(&mut io::stdout().lock(), &db.list_orphan_processes()?)
         }
         ["--summary"] => {
@@ -87,17 +91,45 @@ async fn main() -> Result<()> {
                         .context("invalid STRAYD_PORT")?,
                 )
             };
-            run(Config::load()?, alerts, web_port, tokio::signal::ctrl_c()).await
+            run(
+                Config::load()?,
+                alerts,
+                web_port,
+                wsl,
+                tokio::signal::ctrl_c(),
+            )
+            .await
         }
         _ => anyhow::bail!(
-            "Usage: strayd [--no-notify] [--no-web | --port <u16>] [--summary | --orphans | --reap <pid> --start-time <sec>]"
+            "Usage: strayd [--no-notify] [--no-web | --port <u16>] [--wsl] [--summary | --orphans | --reap <pid> --start-time <sec>]"
         ),
     }
 }
 
-fn scan_orphans(scanner: &mut Scanner, db: &Database, live: bool) -> Result<()> {
-    let snapshot = scanner.scan()?;
-    let new = db.sync_orphan_processes(&snapshot, &chrono::Utc::now().to_rfc3339())?;
+async fn scan_orphans(
+    mut scanner: Scanner,
+    db: Database,
+    live: bool,
+) -> Result<(Scanner, Database)> {
+    let mut snapshot = scanner.scan_guests().await;
+    tokio::task::spawn_blocking(move || {
+        let result = scanner
+            .scan_native(&mut snapshot)
+            .and_then(|()| sync_orphans(&db, &snapshot, live));
+        if live {
+            if let Err(error) = result {
+                tracing::warn!(%error, "Orphan scan failed");
+            }
+        } else {
+            result?;
+        }
+        Ok((scanner, db))
+    })
+    .await?
+}
+
+fn sync_orphans(db: &Database, snapshot: &[proc::OrphanCandidate], live: bool) -> Result<()> {
+    let new = db.sync_orphan_processes(snapshot, &chrono::Utc::now().to_rfc3339())?;
     if live {
         for p in new {
             tracing::info!(pid = p.pid, start_time_sec = p.start_time_sec, reason = %p.reason, "New orphan process");
@@ -156,7 +188,11 @@ fn print_orphans(out: &mut impl io::Write, rows: &[OrphanRecord]) -> Result<()> 
             .join(",");
         table.push([
             p.pid.to_string(),
-            p.start_time_sec.to_string(),
+            if p.start_time_sec == 0 {
+                "-".into()
+            } else {
+                p.start_time_sec.to_string()
+            },
             clipped(&p.name, 32, false),
             format!("{:.1}", p.memory_bytes as f64 / 1_048_576.),
             if ports.is_empty() { "-".into() } else { ports },
@@ -217,17 +253,27 @@ fn print_summary(out: &mut impl io::Write, rows: &[SessionSummary]) -> Result<()
     Ok(())
 }
 
+async fn scan_loop(mut scanner: Scanner, mut db: Database) -> Result<()> {
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        (scanner, db) = scan_orphans(scanner, db, true).await?;
+    }
+}
+
 async fn run(
     config: Config,
     alerts: Alerts,
     web_port: Option<u16>,
+    wsl: bool,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let tailer =
         Tailer::new(Database::open(&config.db_path)?, Arc::clone(&stop)).with_alerts(alerts);
-    let mut db = Database::open(&config.db_path)?;
-    let mut scanner = Scanner::new()?;
+    let db = Database::open(&config.db_path)?;
+    let scanner = Scanner::new(wsl)?;
     let web = if let Some(port) = web_port {
         Some(server::bind(port, Database::open(&config.db_path)?).await?)
     } else {
@@ -239,36 +285,18 @@ async fn run(
             None => std::future::pending().await,
         }
     };
-    tokio::pin!(serve);
-    let mut interval = tokio::time::interval(Duration::from_secs(5));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Poll the server and shutdown independently, including during a WSL timeout.
     let mut worker = tokio::task::spawn_blocking(move || tailer.run(&config));
-    tokio::pin!(shutdown);
-    loop {
-        tokio::select! {
-            biased;
-            result = &mut worker => return result?,
-            result = &mut serve => {
-                stop.store(true, Ordering::Release);
-                worker.await??;
-                return Ok(result?);
-            }
-            signal = &mut shutdown => {
-                stop.store(true, Ordering::Release);
-                worker.await??;
-                return Ok(signal?);
-            }
-            _ = interval.tick() => {
-                let scan = tokio::task::spawn_blocking(move || {
-                    if let Err(error) = scan_orphans(&mut scanner, &db, true) {
-                        tracing::warn!(%error, "Orphan scan failed");
-                    }
-                    (scanner, db)
-                });
-                (scanner, db) = scan.await.inspect_err(|_| stop.store(true, Ordering::Release))?;
-            }
-        }
-    }
+    let result = tokio::select! {
+        biased;
+        result = &mut worker => return result?,
+        result = serve => result.map_err(anyhow::Error::from),
+        signal = shutdown => signal.map_err(anyhow::Error::from),
+        result = scan_loop(scanner, db) => result,
+    };
+    stop.store(true, Ordering::Release);
+    worker.await??;
+    result
 }
 
 #[cfg(test)]
@@ -352,6 +380,7 @@ mod tests {
             },
             Alerts::default(),
             Some(0),
+            false,
             async { Ok(()) },
         )
         .await?;

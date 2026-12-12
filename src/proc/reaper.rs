@@ -1,11 +1,18 @@
 use anyhow::Result;
-use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReapOutcome {
     Terminated,
     SkippedMismatch,
     NotFound,
+}
+
+pub fn is_live(process: &Process) -> bool {
+    !matches!(
+        process.status(),
+        ProcessStatus::Zombie | ProcessStatus::Dead
+    )
 }
 
 fn refresh(sys: &mut System, pid: Pid) -> Option<&Process> {
@@ -17,11 +24,10 @@ fn refresh(sys: &mut System, pid: Pid) -> Option<&Process> {
     if count != 1 {
         return None;
     }
-    sys.process(pid)
-        .filter(|p| p.pid() == pid && super::is_live(p))
+    sys.process(pid).filter(|p| p.pid() == pid && is_live(p))
 }
 
-pub(crate) fn start_time_sec(sys: &mut System, pid: u32) -> Option<u64> {
+pub fn start_time_sec(sys: &mut System, pid: u32) -> Option<u64> {
     refresh(sys, Pid::from_u32(pid))
         .map(Process::start_time)
         .filter(|time| *time != 0)
@@ -146,7 +152,7 @@ mod tests {
     pub(super) fn check_child() -> Result<ExitStatus> {
         let mut sys = System::new()?;
         let mut child = Command::new(std::env::current_exe()?)
-            .args(["--exact", "proc::reaper::tests::sleeper"])
+            .args(["--exact", "reaper::tests::sleeper"])
             .env("STRAYD_TEST_SLEEPER", "1")
             .stdout(Stdio::null())
             .spawn()?;

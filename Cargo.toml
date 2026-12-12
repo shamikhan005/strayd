@@ -3,6 +3,9 @@ name = "strayd"
 version = "0.1.0"
 edition = "2024"
 
+[profile.release]
+strip = true
+
 [dependencies]
 anyhow = "1.0.105"
 axum = { version = "0.8", features = ["ws"] }

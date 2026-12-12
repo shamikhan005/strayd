@@ -3,8 +3,7 @@ use std::{collections::HashMap, ffi::OsStr};
 use anyhow::{Result, ensure};
 use listeners::{Protocol, SocketState};
 use sysinfo::{
-    CpuRefreshKind, Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System,
-    UpdateKind,
+    CpuRefreshKind, Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind,
 };
 
 use crate::ingest::parser::RepoCache;
@@ -16,7 +15,11 @@ mod orphan;
 #[path = "orphan_unix.rs"]
 mod orphan;
 
-pub mod reaper;
+use reaper::is_live;
+pub use strayd::reaper;
+
+#[cfg(windows)]
+mod wsl;
 
 const KEYWORDS: &[&str] = &[
     "claude",
@@ -64,13 +67,6 @@ impl<'a> From<&'a Process> for Node<'a> {
             name: process.name().to_str().unwrap_or_default(),
         }
     }
-}
-
-fn is_live(process: &Process) -> bool {
-    !matches!(
-        process.status(),
-        ProcessStatus::Zombie | ProcessStatus::Dead
-    )
 }
 
 fn candidate(name: &str, cmdline: &str) -> bool {
@@ -122,17 +118,33 @@ fn tcp_ports(listeners: impl IntoIterator<Item = listeners::Listener>) -> HashMa
 
 pub struct Scanner {
     sys: System,
+    #[cfg(windows)]
+    wsl: Option<wsl::Bridge>,
 }
 
 impl Scanner {
-    pub fn new() -> Result<Self> {
+    pub fn new(wsl: bool) -> Result<Self> {
+        #[cfg(unix)]
+        ensure!(!wsl, "--wsl is only available on Windows");
         let mut sys = System::new()?;
         // Process CPU accounting needs the processor count, but no global counters.
         sys.refresh_cpu_list(CpuRefreshKind::nothing());
-        Ok(Self { sys })
+        Ok(Self {
+            sys,
+            #[cfg(windows)]
+            wsl: wsl.then(wsl::Bridge::default),
+        })
     }
 
-    pub fn scan(&mut self) -> Result<Vec<OrphanCandidate>> {
+    pub async fn scan_guests(&mut self) -> Vec<OrphanCandidate> {
+        #[cfg(windows)]
+        if let Some(bridge) = &mut self.wsl {
+            return bridge.scan().await;
+        }
+        Vec::new()
+    }
+
+    pub fn scan_native(&mut self, orphans: &mut Vec<OrphanCandidate>) -> Result<()> {
         let refreshed = self.sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
@@ -153,7 +165,6 @@ impl Scanner {
             }
         };
         let mut repos = RepoCache::default();
-        let mut orphans = Vec::new();
         for process in self.sys.processes().values() {
             let pid = process.pid().as_u32();
             if pid == std::process::id()
@@ -200,7 +211,7 @@ impl Scanner {
                 reason: reason.into(),
             });
         }
-        Ok(orphans)
+        Ok(())
     }
 }
 

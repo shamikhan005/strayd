@@ -344,7 +344,7 @@ function Orphans({ rows, live }: { rows: Orphan[], live: boolean }) {
         <td className="num">{p.cpu_pct.toFixed(1)}%</td>
         <td><span className="tag">{p.reason}</span></td>
         <td className="mono clip secondary" title={p.cwd || p.repo_root || ''}>{p.repo_root || p.cwd || '—'}</td>
-        <td><Reap process={p} live={live}/></td>
+        <td>{p.reason === 'wsl_ppid_1' ? <span className="secondary">Read-only</span> : <Reap process={p} live={live}/>}</td>
       </tr>)}</tbody>
     </table></div> : <div className="empty">
       <Network/>{live ? 'No stray agent or MCP processes detected — scanning every 5s' : 'Waiting for a live scan…'}
