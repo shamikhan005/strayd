@@ -1,6 +1,6 @@
 # strayd
 
-strayd monitors Claude Code, OpenAI Codex, OpenCode, Gemini CLI, and Cursor / Grok Build in one local dashboard. It runs as a single binary on Windows, Linux, and macOS.
+strayd monitors **six harnesses** in one local dashboard. It supports Claude Code, OpenAI Codex, Google Antigravity, OpenCode, Gemini CLI, and Cursor / Grok Build. It runs as a single binary on Windows, Linux, and macOS.
 
 - **Watch the fleet.** See which sessions are working, idle, waiting on approval, or repeating tool failures. Get desktop alerts when a session gets stuck.
 - **Free a port.** Inspect orphaned agents, MCP servers, and dev servers with their listening TCP ports, working directories, and RAM usage. Review and reap individual native processes.
@@ -25,11 +25,12 @@ macOS v0.1 binaries are unsigned. If macOS blocks a download you have verified a
 | --- | --- | --- | --- | --- | --- |
 | Claude Code | Yes | Yes | Yes | Yes | Yes |
 | OpenAI Codex | Yes | Yes | Yes | Yes | Yes |
+| Antigravity (Desktop / IDE and `agy` CLI) · [Brain paths and `ANTIGRAVITY_HOME`](#inputs) | Yes | Yes | With workspace | When logged | Orphaned child processes |
 | OpenCode | Yes | Yes | Yes | Yes | Yes |
 | Gemini CLI | Yes | Yes | Yes | Yes | Yes |
 | Cursor / Grok Build | Yes | Yes | Yes | When logged | Yes |
 
-The dashboard shows `-` for missing usage and excludes those sessions from the cache hit rate. API equivalents use OpenCode's reported cost when available or a known model rate. Git details require a local checkout. Reaping targets verified native processes.
+The dashboard and `strayd --summary` show `-` for missing token counts. The dashboard excludes those sessions from the cache hit rate. API equivalents use OpenCode's reported cost when available or a known model rate. Git details require a local checkout. Reaping targets verified native processes.
 
 ## Inputs
 
@@ -37,11 +38,18 @@ The dashboard shows `-` for missing usage and excludes those sessions from the c
 | --- | --- | --- |
 | Claude Code | `~/.claude/projects/**/*.jsonl` | — |
 | OpenAI Codex | `~/.codex/sessions/**/*.jsonl` | `$CODEX_HOME/sessions/**/*.jsonl` |
+| Antigravity | Desktop / IDE `~/.gemini/antigravity/brain`, CLI `~/.gemini/antigravity-cli/brain`, legacy IDE `~/.gemini/antigravity-ide/brain` | `$ANTIGRAVITY_HOME/brain` or `$ANTIGRAVITY_HOME` if it contains conversation directories |
 | OpenCode | Linux/macOS `~/.local/share/opencode/opencode.db` or Windows `%LOCALAPPDATA%\opencode\opencode.db` | `$OPENCODE_DATA/opencode.db` |
 | Gemini CLI | `~/.gemini/tmp/<project>/chats/session-*.{jsonl,json}` | `$GEMINI_CLI_HOME/tmp/<project>/chats/session-*.{jsonl,json}` |
 | Cursor / Grok Build | `~/.cursor/projects/<project>/agent-transcripts/**/*.jsonl` and `~/.grok/**/*.jsonl` | `$CURSOR_HOME/projects/<project>/agent-transcripts/**/*.jsonl` and `$GROK_HOME/**/*.jsonl` |
 
 On Linux and macOS, `XDG_DATA_HOME` replaces `~/.local/share` unless `OPENCODE_DATA` is set. strayd opens OpenCode's database read-only. Gemini CLI's optional `projects.json` in its home directory maps project IDs to local paths.
+
+**Antigravity** uses `<brain>/<conversation_id>/.system_generated/logs/transcript_full.jsonl`. On Windows the default Desktop root is `%USERPROFILE%\.gemini\antigravity\brain`. strayd reads `transcript.jsonl` only when no full transcript exists for that conversation. It skips `conversations/*.db` and keeps thinking text out of search.
+
+Workspace paths come from the transcript, the sibling `cache/last_conversations.json`, or `~/.gemini/config/projects/*.json`. Sessions without a workspace display as `antigravity:<short-id>`. Usage is counted once per conversation and `step_index`. If a step reports only a token total, strayd counts it as input for the cost estimate.
+
+**Grok Build** stores updates in `~/.grok/sessions/<url-encoded-cwd>/<session-id>/updates.jsonl`. When a row omits the working directory, strayd decodes the directory name and looks for the nearest local Git checkout.
 
 ## CLI
 

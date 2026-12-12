@@ -87,6 +87,7 @@ function Branch({ name }: { name: string | null }) {
 const harnesses = new Map([
   ['claude', { label: 'Claude', path: 'M8 1v14M1 8h14M4.5 2l7 12M2 4.5l12 7M2 11.5l12-7M4.5 14l7-12' }],
   ['codex', { label: 'Codex', path: 'M3 2h10q2 0 2 2v8q0 2-2 2H3q-2 0-2-2V4q0-2 2-2ZM4 5.5 6.5 8 4 10.5M8.5 10.5H12' }],
+  ['antigravity', { label: 'Antigravity', path: 'M1.5 13C5 13 5.5 2.5 8 2.5S11 13 14.5 13M5.5 11.5Q8 8 10.5 11.5' }],
   ['opencode', { label: 'OpenCode', path: 'M2 1.5h12v13H2zM5.5 5h5v6h-5zM5.5 9h5' }],
   ['gemini', { label: 'Gemini', path: 'M8 1Q9 7 15 8Q9 9 8 15Q7 9 1 8Q7 7 8 1Z' }],
   ['cursor', { label: 'Cursor / Grok', path: 'M2 1.5 14.5 7 9 9l-2 5.5ZM9 9l5 5' }],
@@ -292,7 +293,7 @@ function Inspector({ session: s, close }: { session: Session, close: () => void 
       <section>
         <div className="section-title">
           <h1 title={s.location} className="clip">{repo(s)}</h1>
-          <CopyButton text={s.session_id} label={s.session_id.slice(0, 8)}/>
+          <CopyButton text={s.session_id} label={s.session_id.replace(/^antigravity:/, '').slice(0, 8)}/>
         </div>
         <div className="identity"><Status session={s}/><Harness name={s.harness}/><Branch name={s.git_branch}/></div>
         <dl>

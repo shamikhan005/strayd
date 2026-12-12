@@ -222,11 +222,20 @@ fn print_orphans(out: &mut impl io::Write, rows: &[OrphanRecord]) -> Result<()> 
 fn print_summary(out: &mut impl io::Write, rows: &[SessionSummary]) -> Result<()> {
     writeln!(
         out,
-        "{:<8} {:<10} {:<8} {:<34} {:<24} {:>12} {:>12}",
+        "{:<11} {:<10} {:<8} {:<34} {:<24} {:>12} {:>12}",
         "Harness", "Session", "Status", "Repo/cwd", "Model", "Tokens", "API equiv."
     )?;
     for row in rows {
         let location = clipped(&row.location, 34, true);
+        let session = row
+            .session_id
+            .strip_prefix("antigravity:")
+            .unwrap_or(&row.session_id);
+        let tokens = if row.total_tokens > 0 {
+            row.total_tokens.to_string()
+        } else {
+            "-".into()
+        };
         let cost = if !row.priced {
             "-".into()
         } else {
@@ -234,14 +243,14 @@ fn print_summary(out: &mut impl io::Write, rows: &[SessionSummary]) -> Result<()
         };
         writeln!(
             out,
-            "{:<8} {:<10.10} {:<8} {}{:pad$} {:<24.24} {:>12} {:>12}",
+            "{:<11} {:<10.10} {:<8} {}{:pad$} {:<24.24} {:>12} {:>12}",
             row.harness,
-            row.session_id.replace(char::is_control, " "),
+            session.replace(char::is_control, " "),
             row.status,
             location,
             "",
             row.model.replace(char::is_control, " "),
-            row.total_tokens,
+            tokens,
             cost,
             pad = 34 - location.width()
         )?;

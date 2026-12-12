@@ -14,6 +14,7 @@ use crate::config::Config;
 use crate::db::{Database, FileOffset, SessionSummary};
 use crate::notify::Alerts;
 
+mod antigravity;
 mod claude;
 mod codex;
 mod cursor;
@@ -68,9 +69,18 @@ impl Tailer {
             (&config.gemini_tmp, "gemini"),
             (&config.cursor_projects_dir, "cursor"),
             (&config.grok_home, "grok"),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            config
+                .antigravity_roots
+                .iter()
+                .map(|dir| (dir, "antigravity")),
+        ) {
             if dir.is_dir() {
                 roots.push((std::path::absolute(dir)?, harness));
+            } else if harness == "antigravity" {
+                tracing::debug!(path = %dir.display(), "Skipping missing Antigravity brain");
             } else {
                 tracing::warn!(path = %dir.display(), "Log directory unavailable, skipping");
             }
@@ -95,7 +105,12 @@ impl Tailer {
                 match result {
                     Ok(event) if event.need_rescan() => overflow.store(true, Ordering::Release),
                     Ok(event)
-                        if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) =>
+                        if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_))
+                            || (matches!(event.kind, EventKind::Remove(_))
+                                && event
+                                    .paths
+                                    .iter()
+                                    .any(|p| p.ends_with("transcript_full.jsonl"))) =>
                     {
                         // Never block the OS callback. A scan recovers any dropped paths.
                         if events.try_send(event).is_err() {
@@ -165,7 +180,11 @@ impl Tailer {
 
     fn scan_roots(&mut self, roots: &[(PathBuf, &str)]) {
         for (root, harness) in roots {
-            self.scan(root, root, harness);
+            if *harness == "antigravity" {
+                antigravity::scan(self, roots, root);
+            } else {
+                self.scan(root, root, harness);
+            }
         }
     }
 
@@ -196,6 +215,10 @@ impl Tailer {
             else {
                 continue;
             };
+            if *harness == "antigravity" {
+                antigravity::changed(self, roots, root, &path);
+                continue;
+            }
             let Ok(metadata) = path.symlink_metadata() else {
                 // A rename can include the old path after it has disappeared.
                 continue;
@@ -271,17 +294,21 @@ impl Tailer {
         let mut bytes = Vec::new();
         while !self.stop.load(Ordering::Acquire) {
             let batch = self.db.begin_batch()?;
-            let mut offset = self
+            let saved = self
                 .db
                 .get_file_offset(key)?
-                .filter(|row| row.harness == harness && row.byte_offset >= 0)
-                .unwrap_or_else(|| FileOffset {
-                    harness: harness.to_owned(),
-                    byte_offset: 0,
-                    file_size: size,
-                    modified_ms,
-                    parser_state: "{}".into(),
-                });
+                .filter(|row| row.harness == harness && row.byte_offset >= 0);
+            if harness == "antigravity" && saved.is_none() {
+                self.db
+                    .select_antigravity_source(&antigravity::session_id(path)?, key)?;
+            }
+            let mut offset = saved.unwrap_or_else(|| FileOffset {
+                harness: harness.to_owned(),
+                byte_offset: 0,
+                file_size: size,
+                modified_ms,
+                parser_state: "{}".into(),
+            });
             if offset.byte_offset > size {
                 if reader.get_ref().metadata()?.len() > metadata.len() {
                     // Another scan has already read beyond this snapshot.

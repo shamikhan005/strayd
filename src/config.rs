@@ -7,11 +7,27 @@ use anyhow::{Context, Result};
 pub struct Config {
     pub claude_projects_dir: PathBuf,
     pub codex_sessions_dir: PathBuf,
+    pub antigravity_roots: Vec<PathBuf>,
     pub opencode_db: PathBuf,
     pub gemini_tmp: PathBuf,
     pub cursor_projects_dir: PathBuf,
     pub grok_home: PathBuf,
     pub db_path: PathBuf,
+}
+
+fn antigravity_roots(home: &Path, override_dir: Option<PathBuf>) -> Vec<PathBuf> {
+    if let Some(dir) = override_dir {
+        let brain = dir.join("brain");
+        let direct = dir.file_name().is_some_and(|name| name == "brain")
+            || dir.read_dir().is_ok_and(|mut entries| {
+                entries
+                    .any(|entry| entry.is_ok_and(|e| e.path().join(".system_generated").is_dir()))
+            });
+        return vec![if direct { dir } else { brain }];
+    }
+    ["antigravity", "antigravity-cli", "antigravity-ide"]
+        .map(|name| home.join(".gemini").join(name).join("brain"))
+        .into()
 }
 
 #[cfg(windows)]
@@ -48,6 +64,7 @@ impl Config {
             codex_sessions_dir: get("CODEX_HOME")
                 .unwrap_or_else(|| home.join(".codex"))
                 .join("sessions"),
+            antigravity_roots: antigravity_roots(home, get("ANTIGRAVITY_HOME")),
             opencode_db: get("OPENCODE_DATA")
                 .unwrap_or_else(|| opencode_base(home, &get).join("opencode"))
                 .join("opencode.db"),
@@ -80,6 +97,14 @@ mod tests {
         })?;
         assert_eq!(config.claude_projects_dir, home.join(".claude/projects"));
         assert_eq!(config.codex_sessions_dir, home.join(".codex/sessions"));
+        assert_eq!(
+            config.antigravity_roots,
+            [
+                home.join(".gemini/antigravity/brain"),
+                home.join(".gemini/antigravity-cli/brain"),
+                home.join(".gemini/antigravity-ide/brain"),
+            ]
+        );
         assert_eq!(config.opencode_db, Path::new("local/opencode/opencode.db"));
         assert_eq!(config.gemini_tmp, home.join(".gemini/tmp"));
         assert_eq!(config.cursor_projects_dir, home.join(".cursor/projects"));
@@ -97,6 +122,10 @@ mod tests {
     fn overrides_work_without_a_platform_data_dir() -> Result<()> {
         let config = Config::resolve(Path::new("home"), None, |key| Some(key.into()))?;
         assert_eq!(config.codex_sessions_dir, Path::new("CODEX_HOME/sessions"));
+        assert_eq!(
+            config.antigravity_roots,
+            [Path::new("ANTIGRAVITY_HOME/brain")]
+        );
         assert_eq!(config.opencode_db, Path::new("OPENCODE_DATA/opencode.db"));
         assert_eq!(config.gemini_tmp, Path::new("GEMINI_CLI_HOME/tmp"));
         assert_eq!(
@@ -105,6 +134,17 @@ mod tests {
         );
         assert_eq!(config.grok_home, Path::new("GROK_HOME"));
         assert_eq!(config.db_path, Path::new("STRAYD_DB_PATH"));
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_override_can_point_directly_at_conversations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join("id/.system_generated/logs"))?;
+        assert_eq!(
+            antigravity_roots(Path::new("home"), Some(dir.path().into())),
+            [dir.path()]
+        );
         Ok(())
     }
 }

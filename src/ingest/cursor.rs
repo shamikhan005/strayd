@@ -3,10 +3,11 @@ use std::{
     path::Path,
 };
 
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::parser::{ParsedEvent, Tokens, count, failed, string, timestamp};
+use super::parser::{ParsedEvent, Tokens, failed, string, timestamp, tool_id, usage_tokens};
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,95 +16,28 @@ pub struct State {
     model: Option<String>,
 }
 
-fn number(v: &Value, keys: &[&str]) -> i64 {
-    keys.iter()
-        .find_map(|key| v.get(key).filter(|n| n.is_number()))
-        .map(count)
-        .unwrap_or_default()
-}
-
-fn tokens(v: &Value, model: Option<&str>) -> Tokens {
-    let input = number(
-        v,
-        &[
-            "input",
-            "input_tokens",
-            "inputTokens",
-            "prompt_tokens",
-            "promptTokens",
-        ],
-    );
-    let output = number(
-        v,
-        &[
-            "output",
-            "output_tokens",
-            "outputTokens",
-            "completion_tokens",
-            "completionTokens",
-        ],
-    );
-    let read = number(
-        v,
-        &[
-            "cached",
-            "cache_read_input_tokens",
-            "cached_input_tokens",
-            "cached_tokens",
-            "cachedTokens",
-            "cachedInputTokens",
-            "cache_read",
-            "cacheReadTokens",
-        ],
-    )
-    .max(count(&v["input_tokens_details"]["cached_tokens"]))
-    .max(count(&v["prompt_tokens_details"]["cached_tokens"]));
-    let write = number(
-        v,
-        &[
-            "cache_creation_input_tokens",
-            "cache_write_input_tokens",
-            "cacheWriteTokens",
-            "cache_write",
-        ],
-    );
-    if model.map_or_else(
-        || {
-            v.get("cache_read_input_tokens").is_some()
-                || v.get("cache_creation_input_tokens").is_some()
-        },
-        |m| m.to_ascii_lowercase().contains("claude"),
-    ) {
-        return Tokens {
-            input,
-            output,
-            cache_read: read,
-            cache_creation: write,
-        };
+// Grok uses the same filename for every session, even when rows omit sessionId.
+fn grok_session(path: &Path) -> Option<(&str, &str)> {
+    let session = path.parent()?;
+    let slug = session.parent()?;
+    if path.file_name()? != "updates.jsonl" || slug.parent()?.file_name()? != "sessions" {
+        return None;
     }
-    let cache_read = read.min(input);
-    let cache_creation = write.min(input - cache_read);
-    Tokens {
-        input: input - cache_read - cache_creation,
-        output,
-        cache_read,
-        cache_creation,
-    }
+    Some((session.file_name()?.to_str()?, slug.file_name()?.to_str()?))
 }
 
 fn project(path: &Path) -> Option<String> {
+    if let Some((_, slug)) = grok_session(path) {
+        return percent_decode_str(slug)
+            .decode_utf8()
+            .ok()
+            .map(|s| s.into_owned());
+    }
     let dir = path
         .ancestors()
         .find(|p| p.file_name().is_some_and(|n| n == "agent-transcripts"))?
         .parent()?;
     Some(dir.file_name()?.to_string_lossy().into_owned())
-}
-
-fn tool_id(v: &Value) -> Option<String> {
-    string(&v["tool_call_id"])
-        .or_else(|| string(&v["toolCallId"]))
-        .or_else(|| string(&v["tool_use_id"]))
-        .or_else(|| string(&v["call_id"]))
 }
 
 pub fn parse(row: &Value, state: &mut State, path: &Path) -> Option<ParsedEvent> {
@@ -125,7 +59,9 @@ pub fn parse(row: &Value, state: &mut State, path: &Path) -> Option<ParsedEvent>
     let initial =
         state.session_id.is_empty() || session.as_ref().is_some_and(|s| s != &state.session_id);
     if initial {
-        state.session_id = session.or_else(|| Some(path.file_stem()?.to_str()?.to_owned()))?;
+        state.session_id = session
+            .or_else(|| grok_session(path).map(|(id, _)| id.to_owned()))
+            .or_else(|| Some(path.file_stem()?.to_str()?.to_owned()))?;
         state.model = None;
     }
     if let Some(model) = string(&msg["model"]).or_else(|| string(&row["model"])) {
@@ -195,7 +131,7 @@ pub fn parse(row: &Value, state: &mut State, path: &Path) -> Option<ParsedEvent>
         .or_else(|| row.get("usage"))
         .or_else(|| row.get("tokens"))
         .unwrap_or(msg);
-    let counts = tokens(usage, state.model.as_deref());
+    let counts = usage_tokens(usage, state.model.as_deref());
     let id = string(&msg["message_id"])
         .or_else(|| string(&msg["messageId"]))
         .or_else(|| string(&row["message_id"]))
@@ -220,6 +156,45 @@ mod tests {
     use chrono::Utc;
     use serde_json::json;
     use std::{fs, io::Write};
+
+    #[test]
+    fn grok_updates_decode_native_workspace_and_keep_session_ids_distinct() -> anyhow::Result<()> {
+        use notify::{Event, EventKind, event::ModifyKind};
+        use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+
+        let tmp = tempfile::tempdir()?;
+        let cfg = Config::fixture(tmp.path());
+        let repo = tmp.path().join("my repo");
+        fs::create_dir_all(repo.join(".git"))?;
+        let cwd = repo.join("project");
+        let portable = cwd.to_string_lossy().replace('\\', "/");
+        let slug = utf8_percent_encode(&portable, NON_ALPHANUMERIC).to_string();
+        assert!(slug.contains("%2F") && slug.contains("%20"));
+        let sessions = cfg.grok_home.join("sessions").join(slug);
+        fs::create_dir_all(sessions.join("first"))?;
+        fs::create_dir_all(sessions.join("second"))?;
+        let path = sessions.join("first/updates.jsonl");
+        fs::write(&path, "{\"role\":\"user\",\"content\":\"dahlia\"}\n")?;
+        let roots = Tailer::roots(&cfg)?;
+        let mut t = Tailer::new(Database::open(&cfg.db_path)?, Default::default());
+        t.scan_roots(&roots);
+        let row = t.db.session_summary("first")?.unwrap();
+        assert_eq!(row.harness, "cursor");
+        assert_eq!(row.cwd, cwd.to_string_lossy());
+        assert_eq!(row.repo_root.as_deref(), repo.to_str());
+        let second = sessions.join("second/updates.jsonl");
+        fs::write(
+            &second,
+            "{\"role\":\"user\",\"cwd\":\"explicit\",\"content\":\"tulip\"}\n",
+        )?;
+        t.handle_event(
+            &roots,
+            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(second),
+        );
+        assert_eq!(t.db.session_summary("second")?.unwrap().cwd, "explicit");
+        assert_eq!(t.db.search_transcripts("dahlia OR tulip", 10)?.len(), 2);
+        Ok(())
+    }
 
     #[test]
     fn cache_buckets_follow_the_model_and_context_persists() {

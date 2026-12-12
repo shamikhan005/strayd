@@ -33,6 +33,8 @@ pub enum Signal {
     Complete,
     Call { id: Option<String>, signature: u64 },
     Result { id: Option<String>, failed: bool },
+    Waiting,
+    PlannerResponse,
 }
 
 impl Signal {
@@ -52,6 +54,8 @@ impl Signal {
 pub struct Runtime {
     last_ms: i64,
     completed: bool,
+    #[serde(default)]
+    waiting: bool,
     pending: Vec<Pending>,
     signature: Option<u64>,
     repeats: u32,
@@ -74,7 +78,15 @@ impl Runtime {
         }
         self.last_ms = at;
         for signal in signals {
+            self.waiting = matches!(signal, Signal::Waiting);
             match signal {
+                Signal::Waiting => self.completed = false,
+                Signal::PlannerResponse => {
+                    // Each planner snapshot lists the current calls, including
+                    // tools that never produced a separate result record.
+                    self.completed = false;
+                    self.pending.clear();
+                }
                 Signal::Start | Signal::Complete => {
                     *self = Self {
                         last_ms: at,
@@ -129,10 +141,11 @@ impl Runtime {
         if age <= IDLE_MS && (errors >= 3 || (self.repeats >= 3 && self.failed_repeat)) {
             return Status::Looping;
         }
-        if self
-            .pending
-            .iter()
-            .any(|p| now.saturating_sub(p.since_ms) >= WAIT_MS)
+        if self.waiting
+            || self
+                .pending
+                .iter()
+                .any(|p| now.saturating_sub(p.since_ms) >= WAIT_MS)
         {
             return Status::Waiting;
         }

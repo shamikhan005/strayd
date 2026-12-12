@@ -57,6 +57,34 @@ pub struct SearchHit {
 }
 
 impl Database {
+    /// Switch the derived index and checkpoint together in the first new batch.
+    pub fn select_antigravity_source(&self, session: &str, path: &str) -> Result<()> {
+        let previous: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT path FROM antigravity_sources WHERE session_id=?1",
+                [session],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(previous) = previous {
+            self.conn
+                .execute("DELETE FROM file_offsets WHERE path=?1", [previous])?;
+            self.conn
+                .execute("DELETE FROM transcript_fts WHERE session_id=?1", [session])?;
+            // Usage, snapshots and pending calls reference the session with ON DELETE CASCADE.
+            self.conn.execute(
+                "DELETE FROM sessions WHERE session_id=?1 AND harness='antigravity'",
+                [session],
+            )?;
+        }
+        self.conn.execute(
+            "INSERT INTO antigravity_sources(session_id,path) VALUES (?1,?2)",
+            (session, path),
+        )?;
+        Ok(())
+    }
+
     /// Return only identities newly inserted by this transaction.
     pub fn sync_orphan_processes<'a>(
         &self,
@@ -385,7 +413,8 @@ impl Database {
             let total_tokens =
                 input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens;
             let priced = est_cost_usd != 0.
-                || (pricing::is_priced(&model) && (harness != "cursor" || total_tokens > 0));
+                || (pricing::is_priced(&model)
+                    && (total_tokens > 0 || !matches!(harness.as_str(), "cursor" | "antigravity")));
             Ok(SessionSummary {
                 session_id: row.get(0)?,
                 harness,

@@ -5,7 +5,7 @@ use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{RawLogLine, claude, codex, cursor, gemini, state::Signal};
+use super::{RawLogLine, antigravity, claude, codex, cursor, gemini, state::Signal};
 
 // Keep old Codex checkpoints wire-compatible. Each adapter only decodes its own state.
 #[derive(Serialize)]
@@ -13,6 +13,7 @@ use super::{RawLogLine, claude, codex, cursor, gemini, state::Signal};
 pub enum State {
     Claude {},
     Codex(codex::State),
+    Antigravity(antigravity::State),
     Gemini(gemini::State),
     Cursor(cursor::State),
 }
@@ -22,6 +23,7 @@ impl State {
         Ok(match harness {
             "claude" => Self::Claude {},
             "codex" => Self::Codex(serde_json::from_str(saved)?),
+            "antigravity" => Self::Antigravity(serde_json::from_str(saved)?),
             "gemini" => Self::Gemini(serde_json::from_str(saved)?),
             "cursor" => Self::Cursor(serde_json::from_str(saved)?),
             _ => anyhow::bail!("unsupported harness"),
@@ -36,6 +38,92 @@ pub struct Tokens {
     pub output: i64,
     pub cache_read: i64,
     pub cache_creation: i64,
+}
+
+fn number(v: &Value, keys: &[&str]) -> i64 {
+    keys.iter()
+        .find_map(|key| v.get(key).filter(|n| n.is_number()))
+        .map(count)
+        .unwrap_or_default()
+}
+
+pub(super) fn usage_tokens(v: &Value, model: Option<&str>) -> Tokens {
+    let input = number(
+        v,
+        &[
+            "input",
+            "input_tokens",
+            "inputTokens",
+            "inputTokenCount",
+            "input_token_count",
+            "prompt_tokens",
+            "promptTokens",
+            "promptTokenCount",
+            "prompt_token_count",
+        ],
+    );
+    let output = number(
+        v,
+        &[
+            "output",
+            "output_tokens",
+            "outputTokens",
+            "outputTokenCount",
+            "output_token_count",
+            "completion_tokens",
+            "completionTokens",
+            "candidatesTokenCount",
+            "candidates_token_count",
+        ],
+    );
+    let read = number(
+        v,
+        &[
+            "cached",
+            "cache_read_input_tokens",
+            "cached_input_tokens",
+            "cached_tokens",
+            "cachedTokens",
+            "cachedContentTokenCount",
+            "cached_content_token_count",
+            "cachedInputTokens",
+            "cache_read",
+            "cacheReadTokens",
+        ],
+    )
+    .max(count(&v["input_tokens_details"]["cached_tokens"]))
+    .max(count(&v["prompt_tokens_details"]["cached_tokens"]));
+    let write = number(
+        v,
+        &[
+            "cache_creation_input_tokens",
+            "cache_write_input_tokens",
+            "cacheWriteTokens",
+            "cache_write",
+        ],
+    );
+    if model.map_or_else(
+        || {
+            v.get("cache_read_input_tokens").is_some()
+                || v.get("cache_creation_input_tokens").is_some()
+        },
+        |m| m.to_ascii_lowercase().contains("claude"),
+    ) {
+        return Tokens {
+            input,
+            output,
+            cache_read: read,
+            cache_creation: write,
+        };
+    }
+    let cache_read = read.min(input);
+    let cache_creation = write.min(input - cache_read);
+    Tokens {
+        input: input - cache_read - cache_creation,
+        output,
+        cache_read,
+        cache_creation,
+    }
 }
 
 pub struct Usage {
@@ -86,21 +174,26 @@ impl ParsedEvent {
     }
 
     pub fn call_record(&mut self, call: &Value) {
-        let id = string(&call["id"]).or_else(|| string(&call["callId"]));
-        let name = string(&call["name"]).or_else(|| string(&call["function"]["name"]));
+        let id = string(&call["id"]).or_else(|| tool_id(call));
+        let name = string(&call["name"])
+            .or_else(|| string(&call["function"]["name"]))
+            .or_else(|| string(&call["tool_name"]))
+            .or_else(|| string(call));
         let input = call
             .get("args")
+            .or_else(|| call.get("arguments"))
             .or_else(|| call.get("input"))
             .unwrap_or(&call["function"]["arguments"]);
         if let Some(name) = name {
             self.tool_call(id.clone(), name, input);
+        } else if id.is_some() {
+            self.signals.push(Signal::call(id.clone(), "tool", input));
+        } else {
+            tracing::debug!("Ignoring unknown tool call shape");
         }
         let failed = failed(call);
         if failed
-            || matches!(
-                call["status"].as_str(),
-                Some("success" | "completed" | "cancelled")
-            )
+            || has_status(call, &["success", "completed", "cancelled", "done"])
             || !call["result"].is_null()
         {
             self.tool_result(id, failed, call.get("error").unwrap_or(&call["result"]));
@@ -140,6 +233,12 @@ impl ParsedEvent {
             self.entries.push((role, text));
         } else if let Some(blocks) = value.as_array() {
             for block in blocks {
+                if matches!(
+                    block["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                ) {
+                    continue;
+                }
                 if let Some(text) = string(&block["text"]) {
                     self.entries.push((role, text));
                 }
@@ -148,8 +247,22 @@ impl ParsedEvent {
     }
 }
 
+pub fn tool_id(v: &Value) -> Option<String> {
+    string(&v["tool_call_id"])
+        .or_else(|| string(&v["toolCallId"]))
+        .or_else(|| string(&v["tool_use_id"]))
+        .or_else(|| string(&v["call_id"]))
+        .or_else(|| string(&v["callId"]))
+}
+
+fn has_status(value: &Value, statuses: &[&str]) -> bool {
+    value["status"]
+        .as_str()
+        .is_some_and(|s| statuses.iter().any(|status| s.eq_ignore_ascii_case(status)))
+}
+
 pub fn failed(value: &Value) -> bool {
-    matches!(value["status"].as_str(), Some("failed" | "error"))
+    has_status(value, &["failed", "error", "failure", "errored"])
         || value["is_error"] == true
         || value["isError"] == true
         || (!value["error"].is_null() && value["error"] != false)
@@ -307,6 +420,7 @@ pub fn parse(
     let mut events: Vec<_> = match state {
         State::Claude {} => claude::parse(&row).into_iter().collect(),
         State::Codex(s) => codex::parse(&row, s).into_iter().collect(),
+        State::Antigravity(s) => antigravity::parse(&row, s, path).into_iter().collect(),
         State::Cursor(s) => cursor::parse(&row, s, path).into_iter().collect(),
         State::Gemini(s) => gemini::parse(&row, s, path),
     };

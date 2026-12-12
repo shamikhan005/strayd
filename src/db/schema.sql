@@ -7,6 +7,12 @@ CREATE TABLE IF NOT EXISTS file_offsets (
     parser_state TEXT NOT NULL DEFAULT '{}'
 );
 
+-- A full transcript can supersede a previously tailed fallback, even across restarts.
+CREATE TABLE IF NOT EXISTS antigravity_sources (
+    session_id TEXT PRIMARY KEY,
+    path TEXT NOT NULL REFERENCES file_offsets(path) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
     parent_session_id TEXT,
