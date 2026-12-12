@@ -1,10 +1,10 @@
 # strayd
 
-A local-only, single-binary coding-agent supervisor for Claude Code and OpenAI Codex on Windows, Linux, and macOS.
+strayd monitors Claude Code, OpenAI Codex, OpenCode, Gemini CLI, and Cursor / Grok Build in one local dashboard. It runs as a single binary on Windows, Linux, and macOS.
 
 - **Watch the fleet.** See which sessions are working, idle, waiting on approval, or repeating tool failures. Get desktop alerts when a session gets stuck.
 - **Free a port.** Inspect orphaned agents, MCP servers, and dev servers with their listening TCP ports, working directories, and RAM usage. Review and reap individual native processes.
-- **Track usage.** See input, output, and cache tokens deduplicated by `message_id`. API-equivalent cost estimates use pay-as-you-go rates. Subscription charges are separate.
+- **Track usage.** Compare input, output, and cache tokens deduplicated by `message_id`. API estimates use pay-as-you-go rates and exclude subscriptions.
 - **Resume work.** Search transcripts offline with SQLite FTS5. Copy a Markdown handoff with session context, recent commits, working tree changes, and diff stats.
 
 ## Quickstart
@@ -18,6 +18,30 @@ strayd
 Open [127.0.0.1:4747](http://127.0.0.1:4747). Leave the terminal running. Press Ctrl+C to stop. The dashboard and SQLite are embedded. Git is optional for handoffs.
 
 macOS v0.1 binaries are unsigned. If macOS blocks a download you have verified and trust, run `xattr -d com.apple.quarantine ./strayd` in the extracted directory.
+
+## Supported Harnesses
+
+| Harness | Fleet Status | FTS5 Search | Git Handoffs | Token/API-equiv. | Orphan/Port Reaping |
+| --- | --- | --- | --- | --- | --- |
+| Claude Code | Yes | Yes | Yes | Yes | Yes |
+| OpenAI Codex | Yes | Yes | Yes | Yes | Yes |
+| OpenCode | Yes | Yes | Yes | Yes | Yes |
+| Gemini CLI | Yes | Yes | Yes | Yes | Yes |
+| Cursor / Grok Build | Yes | Yes | Yes | When logged | Yes |
+
+The dashboard shows `-` for missing usage and excludes those sessions from the cache hit rate. API equivalents use OpenCode's reported cost when available or a known model rate. Git details require a local checkout. Reaping targets verified native processes.
+
+## Inputs
+
+| Harness | Default local input | With an override |
+| --- | --- | --- |
+| Claude Code | `~/.claude/projects/**/*.jsonl` | — |
+| OpenAI Codex | `~/.codex/sessions/**/*.jsonl` | `$CODEX_HOME/sessions/**/*.jsonl` |
+| OpenCode | Linux/macOS `~/.local/share/opencode/opencode.db` or Windows `%LOCALAPPDATA%\opencode\opencode.db` | `$OPENCODE_DATA/opencode.db` |
+| Gemini CLI | `~/.gemini/tmp/<project>/chats/session-*.{jsonl,json}` | `$GEMINI_CLI_HOME/tmp/<project>/chats/session-*.{jsonl,json}` |
+| Cursor / Grok Build | `~/.cursor/projects/<project>/agent-transcripts/**/*.jsonl` and `~/.grok/**/*.jsonl` | `$CURSOR_HOME/projects/<project>/agent-transcripts/**/*.jsonl` and `$GROK_HOME/**/*.jsonl` |
+
+On Linux and macOS, `XDG_DATA_HOME` replaces `~/.local/share` unless `OPENCODE_DATA` is set. strayd opens OpenCode's database read-only. Gemini CLI's optional `projects.json` in its home directory maps project IDs to local paths.
 
 ## CLI
 
@@ -36,8 +60,7 @@ macOS v0.1 binaries are unsigned. If macOS blocks a download you have verified a
 
 ## Privacy and footprint
 
-- **100% local.** SQLite uses WAL mode in the platform data directory under `strayd/strayd.db`. Set `STRAYD_DB_PATH` to change it. Zero telemetry uploads or cloud calls.
-- **Inputs.** strayd reads `~/.claude/projects` and `~/.codex/sessions`. Set `CODEX_HOME` to change the Codex home directory.
+- **Local storage.** SQLite uses WAL mode in the platform data directory under `strayd/strayd.db`. Set `STRAYD_DB_PATH` to change it. strayd makes no cloud calls.
 - **Loopback only.** The dashboard binds to `127.0.0.1`. Its API exposes transcripts, command lines, and process controls. Keep it off public proxies and tunnels.
 - **Kill guard.** strayd verifies `(pid, start_time_sec)` before signaling a process. A mismatch or missing value skips termination. Reaping is always manual.
 - **Idle RAM.** Typically ~12–17 MB for the release binary. Usage varies with the host and workload.

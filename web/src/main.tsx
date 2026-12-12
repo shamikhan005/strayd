@@ -19,6 +19,10 @@ const explanation = 'Estimated pay-as-you-go API value — flat-rate subscriptio
 const number = new Intl.NumberFormat('en-US')
 const dollars = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
 const usd = (n: number) => n > 0 && n < 0.01 ? '<$0.01' : dollars.format(n)
+const tokens = (total: number) => total > 0 ? number.format(total) : '-'
+const hasUsage = (s: Session) => s.total_tokens > 0
+const hasCost = (s: Session) => hasUsage(s) && s.priced
+const exactCost = (s: Session) => '$' + s.est_cost_usd.toFixed(6)
 const repo = (s: Session) => s.location.split(/[\\/]/).filter(Boolean).pop() || s.session_id
 
 function timestamp(at: string) {
@@ -38,10 +42,11 @@ function elapsed(at: string) {
 function cacheHit(sessions: Session[]) {
   let reads = 0, total = 0
   for (const s of sessions) {
+    if (!hasUsage(s)) continue
     reads += s.cache_read_tokens
     total += s.input_tokens + s.cache_read_tokens + s.cache_creation_tokens
   }
-  return total ? (reads * 100 / total).toFixed(1) + '%' : '—'
+  return total ? (reads * 100 / total).toFixed(1) + '%' : '-'
 }
 
 function Overview({ data }: { data?: Snapshot }) {
@@ -53,15 +58,15 @@ function Overview({ data }: { data?: Snapshot }) {
     ['orphan', 'Orphans', totals?.orphans],
   ] as const
   return <div className="telemetry">
-    <div><span><Activity/>Tokens</span><strong>{totals ? number.format(totals.total_tokens) : '—'}</strong></div>
+    <div><span><Activity/>Tokens</span><strong>{tokens(totals?.total_tokens ?? 0)}</strong></div>
     <div>
       <span><CircleDollarSign/>API equiv.
         <button className="info" aria-label={explanation}><Info/><span role="tooltip">{explanation}</span></button>
       </span>
-      <strong>{data?.sessions.some(s => s.priced) ? usd(data.totals.est_cost_usd) : '—'}</strong>
+      <strong>{data?.sessions.some(hasCost) ? usd(data.totals.est_cost_usd) : '-'}</strong>
     </div>
     <div title="Cache reads divided by all input tokens, including cache writes">
-      <span><Gauge/>Cache hit %</span><strong>{data ? cacheHit(data.sessions) : '—'}</strong>
+      <span><Gauge/>Cache hit %</span><strong>{cacheHit(data?.sessions ?? [])}</strong>
     </div>
     {counts.map(([state, label, count]) => <div key={state} className={count ? state : 'idle'}>
       <span><i/>{label}</span><strong>{count ?? '—'}</strong>
@@ -79,12 +84,19 @@ function Branch({ name }: { name: string | null }) {
   return name && <span className="tag branch" title={name}><GitBranch/><span className="clip">{name}</span></span>
 }
 
+const harnesses = new Map([
+  ['claude', { label: 'Claude', path: 'M8 1v14M1 8h14M4.5 2l7 12M2 4.5l12 7M2 11.5l12-7M4.5 14l7-12' }],
+  ['codex', { label: 'Codex', path: 'M3 2h10q2 0 2 2v8q0 2-2 2H3q-2 0-2-2V4q0-2 2-2ZM4 5.5 6.5 8 4 10.5M8.5 10.5H12' }],
+  ['opencode', { label: 'OpenCode', path: 'M2 1.5h12v13H2zM5.5 5h5v6h-5zM5.5 9h5' }],
+  ['gemini', { label: 'Gemini', path: 'M8 1Q9 7 15 8Q9 9 8 15Q7 9 1 8Q7 7 8 1Z' }],
+  ['cursor', { label: 'Cursor / Grok', path: 'M2 1.5 14.5 7 9 9l-2 5.5ZM9 9l5 5' }],
+])
+
 function Harness({ name }: { name: string }) {
+  const harness = harnesses.get(name)
   return <span className="harness">
-    {name === 'claude' ? <svg viewBox="0 0 16 16" aria-hidden="true">
-      {Array.from({ length: 9 }, (_, i) => <path key={i} d="M8 1V15" transform={'rotate(' + i * 20 + ' 8 8)'} />)}
-    </svg> : <SquareTerminal/>}
-    {name}
+    {harness ? <svg viewBox="0 0 16 16" aria-hidden="true"><path d={harness.path}/></svg> : <SquareTerminal aria-hidden="true"/>}
+    {harness?.label ?? name}
   </span>
 }
 
@@ -104,7 +116,10 @@ type SortKey = 'total_tokens' | 'est_cost_usd' | 'last_event_at'
 function Fleet({ sessions, inspect }: { sessions: Session[], inspect: Inspect }) {
   const [filter, setFilter] = useState('')
   const [status, setStatus] = useState('')
-  const [harness, setHarness] = useState('')
+  const [selectedHarness, setHarness] = useState('')
+  const available = new Set(sessions.map(s => s.harness))
+  const options = [...harnesses.keys()].filter(name => available.has(name))
+  const harness = options.includes(selectedHarness) ? selectedHarness : ''
   const [limit, setLimit] = useState(50)
   const [sort, setSort] = useState<SortKey>('last_event_at')
   const [descending, setDescending] = useState(true)
@@ -113,7 +128,8 @@ function Fleet({ sessions, inspect }: { sessions: Session[], inspect: Inspect })
     (!query || [s.location, s.cwd, s.git_branch, s.model, s.session_id].some(t => t?.toLowerCase().includes(query))))
   if (sort !== 'last_event_at' || !descending) {
     rows.sort((a, b) => {
-      if (sort === 'est_cost_usd' && a.priced !== b.priced) return a.priced ? -1 : 1
+      if (sort === 'est_cost_usd' && hasCost(a) !== hasCost(b)) return hasCost(a) ? -1 : 1
+      if (sort === 'total_tokens' && hasUsage(a) !== hasUsage(b)) return hasUsage(a) ? -1 : 1
       const order = sort === 'last_event_at' ? a[sort].localeCompare(b[sort]) : a[sort] - b[sort]
       return descending ? -order : order
     })
@@ -136,7 +152,7 @@ function Fleet({ sessions, inspect }: { sessions: Session[], inspect: Inspect })
       <label className="field"><Search/><input type="search" aria-label="Filter sessions"
         value={filter} placeholder="Filter repo, model, branch..." onChange={e => setFilter(e.target.value)}/></label>
       <Segments label="status" options={['working', 'waiting', 'looping', 'idle']} value={status} change={setStatus}/>
-      <Segments label="harness" options={['claude', 'codex']} value={harness} change={setHarness}/>
+      <Segments label="harness" options={options} value={harness} change={setHarness}/>
     </div>
     <div className="scroll">
       <table className="fleet" aria-label="Sessions">
@@ -154,8 +170,10 @@ function Fleet({ sessions, inspect }: { sessions: Session[], inspect: Inspect })
           </div></td>
           <td><Harness name={s.harness}/></td>
           <td className="mono secondary clip" title={s.model}>{s.model || '—'}</td>
-          <td className="num">{number.format(s.total_tokens)}</td>
-          <td className="num" title={s.priced ? '$' + s.est_cost_usd.toFixed(6) : 'Unpriced model'}>{s.priced ? usd(s.est_cost_usd) : '—'}</td>
+          <td className="num">{tokens(s.total_tokens)}</td>
+          <td className="num" title={hasCost(s) ? exactCost(s) : s.total_tokens ? 'Unpriced model' : 'No usage reported'}>
+            {hasCost(s) ? usd(s.est_cost_usd) : '-'}
+          </td>
           <td className="right muted" title={timestamp(s.last_event_at)}>{elapsed(s.last_event_at)}</td>
           <td><ChevronRight className="chevron"/></td>
         </tr>)}</tbody>
@@ -164,7 +182,7 @@ function Fleet({ sessions, inspect }: { sessions: Session[], inspect: Inspect })
     {!rows.length && <div className="empty">
       <Layers/>
       {sessions.length ? <>No matching sessions<button onClick={() => {setFilter(''); setStatus(''); setHarness('')}}>Clear filters</button></>
-        : <>No sessions yet<span>Waiting for local Claude or Codex logs.</span></>}
+        : <>No sessions yet<span>Waiting for local session data.</span></>}
     </div>}
     {rows.length > limit && <button className="more" onClick={() => setLimit(limit + 50)}>Show more <ChevronDown/></button>}
     {rows.length > 0 && <div className="summary">{Math.min(rows.length, limit)} of {sessions.length} sessions</div>}
@@ -239,20 +257,20 @@ function Breakdown({ session: s }: { session: Session }) {
     ['Output', s.output_tokens, 'output'],
   ] as const
   return <section>
-    <div className="section-title"><h2>Token breakdown</h2><code>{number.format(s.total_tokens)}</code></div>
-    <svg className="breakdown" viewBox="0 0 100 1" preserveAspectRatio="none" aria-hidden="true">
+    <div className="section-title"><h2>Token breakdown</h2><code>{tokens(s.total_tokens)}</code></div>
+    {hasUsage(s) && <svg className="breakdown" viewBox="0 0 100 1" preserveAspectRatio="none" aria-hidden="true">
       {parts.map(([label, count, key], i) => {
         const offset = parts.slice(0, i).reduce((sum, part) => sum + part[1], 0)
-        const scale = 100 / (s.total_tokens || 1)
+        const scale = 100 / s.total_tokens
         return <rect key={key} className={key} x={offset * scale} width={count * scale} height="1"/>
       })}
-    </svg>
+    </svg>}
     <dl>
-      {parts.map(([label, count, key]) => <div key={key}>
+      {hasUsage(s) && parts.map(([label, count, key]) => <div key={key}>
         <dt><span className={'swatch ' + key}/>{label}</dt><dd>{number.format(count)}</dd>
       </div>)}
       <div><dt>Cache hit</dt><dd>{cacheHit([s])}</dd></div>
-      <div title={explanation}><dt>API equiv.</dt><dd>{s.priced ? '$' + s.est_cost_usd.toFixed(6) : '—'}</dd></div>
+      <div title={explanation}><dt>API equiv.</dt><dd>{hasCost(s) ? exactCost(s) : '-'}</dd></div>
     </dl>
   </section>
 }
@@ -390,6 +408,7 @@ function Transcripts({ sessions, inspect }: { sessions: Session[], inspect: Insp
         const session = byId.get(hit.session_id)
         return <button className="result" key={i} disabled={!session} onClick={() => inspect(hit.session_id)}>
           <span className="result-meta"><span className="tag">{hit.role}</span>
+            {session && <Harness name={session.harness}/>}
             <strong className="clip">{session ? repo(session) : hit.session_id}</strong>
             <time>{timestamp(hit.recorded_at)}</time><ChevronRight className="chevron"/>
           </span>
