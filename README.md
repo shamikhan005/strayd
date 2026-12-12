@@ -84,3 +84,7 @@ cargo build --release
 ```
 
 Copy just `target/release/strayd` (Windows `target\release\strayd.exe`). Rebuild the dashboard before compiling after any frontend changes.
+
+## License
+
+strayd is licensed under the [MIT License](LICENSE).
