@@ -1,0 +1,152 @@
+use std::{fs, path::Path};
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+
+pub struct Database {
+    conn: Connection,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileOffset {
+    pub harness: String,
+    pub byte_offset: i64,
+    pub file_size: i64,
+    pub modified_ms: i64,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("could not create {}", parent.display()))?;
+        }
+
+        let mut conn =
+            Connection::open(path).with_context(|| format!("could not open {}", path.display()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
+
+        let tx = conn.transaction()?;
+        tx.execute_batch(include_str!("schema.sql"))
+            .context("could not apply SQLite schema")?;
+        tx.commit()?;
+        Ok(Self { conn })
+    }
+
+    pub fn get_file_offset(&self, path: &str) -> Result<Option<FileOffset>> {
+        self.conn
+            .query_row(
+                "SELECT harness, byte_offset, file_size, modified_ms
+                 FROM file_offsets WHERE path = ?1",
+                [path],
+                |row| {
+                    Ok(FileOffset {
+                        harness: row.get(0)?,
+                        byte_offset: row.get(1)?,
+                        file_size: row.get(2)?,
+                        modified_ms: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .context("could not read file offset")
+    }
+
+    pub fn upsert_file_offset(&self, path: &str, offset: &FileOffset) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO file_offsets (path, harness, byte_offset, file_size, modified_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(path) DO UPDATE SET
+                 harness = excluded.harness,
+                 byte_offset = excluded.byte_offset,
+                 file_size = excluded.file_size,
+                 modified_ms = excluded.modified_ms",
+            params![
+                path,
+                offset.harness,
+                offset.byte_offset,
+                offset.file_size,
+                offset.modified_ms,
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn enables_wal_normal_sync_and_foreign_keys() -> Result<()> {
+        let temp = tempdir()?;
+        let db = Database::open(&temp.path().join("strayd.db"))?;
+        let mode: String = db
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        let sync: i64 = db
+            .conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        let foreign_keys: bool = db
+            .conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        assert_eq!(mode, "wal");
+        assert_eq!(sync, 1);
+        assert!(foreign_keys);
+        Ok(())
+    }
+
+    #[test]
+    fn transcript_fts_supports_stemmed_search() -> Result<()> {
+        let temp = tempdir()?;
+        let db = Database::open(&temp.path().join("strayd.db"))?;
+        db.conn.execute(
+            "INSERT INTO transcript_fts (session_id, role, content, recorded_at)
+             VALUES ('s1', 'assistant', 'Running tests', '2026-01-01T00:00:00Z')",
+            [],
+        )?;
+        let session_id: String = db.conn.query_row(
+            "SELECT session_id FROM transcript_fts WHERE transcript_fts MATCH ?1",
+            ["run"],
+            |row| row.get(0),
+        )?;
+        assert_eq!(session_id, "s1");
+        Ok(())
+    }
+
+    #[test]
+    fn file_offset_upsert_survives_reopening_and_migration() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("strayd.db");
+        let db = Database::open(&path)?;
+        let log = "logs/session.jsonl";
+        assert_eq!(db.get_file_offset(log)?, None);
+
+        let initial = FileOffset {
+            harness: "claude".into(),
+            byte_offset: 32,
+            file_size: 64,
+            modified_ms: 1000,
+        };
+        db.upsert_file_offset(log, &initial)?;
+        assert_eq!(db.get_file_offset(log)?, Some(initial));
+
+        let updated = FileOffset {
+            harness: "codex".into(),
+            byte_offset: 80,
+            file_size: 96,
+            modified_ms: 2000,
+        };
+        db.upsert_file_offset(log, &updated)?;
+        drop(db);
+
+        let reopened = Database::open(&path)?;
+        assert_eq!(reopened.get_file_offset(log)?, Some(updated));
+        Ok(())
+    }
+}
