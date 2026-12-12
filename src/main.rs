@@ -1,6 +1,7 @@
 mod config;
 mod db;
 mod ingest;
+mod proc;
 
 use std::{
     io,
@@ -8,14 +9,16 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::Result;
 use tracing_subscriber::EnvFilter;
 
 use config::Config;
-use db::{Database, SessionSummary};
+use db::{Database, OrphanRecord, SessionSummary};
 use ingest::Tailer;
+use proc::Scanner;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -26,11 +29,57 @@ async fn main() -> Result<()> {
         .map_err(anyhow::Error::from_boxed)?;
 
     let config = Config::load()?;
+    if std::env::args_os().skip(1).any(|arg| arg == "--orphans") {
+        let db = Database::open(&config.db_path)?;
+        scan_orphans(&mut Scanner::new()?, &db, false)?;
+        return print_orphans(&mut io::stdout().lock(), &db.list_orphan_processes()?);
+    }
     if std::env::args().skip(1).any(|arg| arg == "--summary") {
         let tailer = Tailer::new(Database::open(&config.db_path)?, Arc::default());
         return print_summary(&mut io::stdout().lock(), &tailer.summary(&config)?);
     }
     run(config, tokio::signal::ctrl_c()).await
+}
+
+fn scan_orphans(scanner: &mut Scanner, db: &Database, live: bool) -> Result<()> {
+    let snapshot = scanner.scan()?;
+    let new = db.sync_orphan_processes(&snapshot, &chrono::Utc::now().to_rfc3339())?;
+    if live {
+        for p in new {
+            tracing::info!(pid = p.pid, start_time_sec = p.start_time_sec, reason = %p.reason, "New orphan process");
+        }
+    }
+    Ok(())
+}
+
+fn print_orphans(out: &mut impl io::Write, rows: &[OrphanRecord]) -> Result<()> {
+    writeln!(
+        out,
+        "{:<7} | {:<10} | {:<20} | {:>8} | {:<12} | {:<20} | Repo/CWD",
+        "PID", "StartTime", "Name", "RAM MB", "Ports", "Reason"
+    )?;
+    for row in rows {
+        let p = &row.process;
+        let location = p.repo_root.as_deref().or(p.cwd.as_deref()).unwrap_or("-");
+        let ports = p
+            .bound_ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        writeln!(
+            out,
+            "{:<7} | {:<10} | {:<20} | {:>8.1} | {:<12} | {:<20} | {}",
+            p.pid,
+            p.start_time_sec,
+            p.name.replace(char::is_control, " "),
+            p.memory_bytes as f64 / 1_048_576.,
+            if ports.is_empty() { "-" } else { &ports },
+            p.reason,
+            location.replace(char::is_control, " ")
+        )?;
+    }
+    Ok(())
 }
 
 fn print_summary(out: &mut impl io::Write, rows: &[SessionSummary]) -> Result<()> {
@@ -63,14 +112,30 @@ fn print_summary(out: &mut impl io::Write, rows: &[SessionSummary]) -> Result<()
 async fn run(config: Config, shutdown: impl Future<Output = io::Result<()>>) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let tailer = Tailer::new(Database::open(&config.db_path)?, Arc::clone(&stop));
+    let mut db = Database::open(&config.db_path)?;
+    let mut scanner = Scanner::new()?;
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut worker = tokio::task::spawn_blocking(move || tailer.run(&config));
-    tokio::select! {
-        result = &mut worker => result?,
-        signal = shutdown => {
-            stop.store(true, Ordering::Release);
-            worker.await??;
-            signal?;
-            Ok(())
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut worker => return result?,
+            signal = &mut shutdown => {
+                stop.store(true, Ordering::Release);
+                worker.await??;
+                return Ok(signal?);
+            }
+            _ = interval.tick() => {
+                let scan = tokio::task::spawn_blocking(move || {
+                    if let Err(error) = scan_orphans(&mut scanner, &db, true) {
+                        tracing::warn!(%error, "Orphan scan failed");
+                    }
+                    (scanner, db)
+                });
+                (scanner, db) = scan.await.inspect_err(|_| stop.store(true, Ordering::Release))?;
+            }
         }
     }
 }

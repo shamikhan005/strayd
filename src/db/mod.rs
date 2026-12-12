@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 mod queries;
-pub use queries::SessionSummary;
+pub use queries::{OrphanRecord, SessionSummary};
 
 pub struct Database {
     conn: Connection,
@@ -48,6 +48,21 @@ impl Database {
                  UPDATE file_offsets SET byte_offset = 0;
                  ALTER TABLE sessions ADD COLUMN parent_uuid TEXT;",
             )?;
+        }
+        if tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 0 {
+            // Existing checkpoints skip old session metadata. Repair only the paths
+            // without replaying log files or duplicating transcript entries.
+            let mut repos = crate::ingest::parser::RepoCache::default();
+            let mut select =
+                tx.prepare("SELECT session_id,cwd FROM sessions WHERE cwd LIKE 'file://%'")?;
+            let mut update =
+                tx.prepare("UPDATE sessions SET cwd=?2,repo_root=?3 WHERE session_id=?1")?;
+            let mut rows = select.query([])?;
+            while let Some(row) = rows.next()? {
+                let (cwd, root) = repos.resolve(&row.get::<_, String>(1)?);
+                update.execute(params![row.get::<_, String>(0)?, cwd, root])?;
+            }
+            tx.pragma_update(None, "user_version", 1)?;
         }
         tx.commit()?;
         Ok(Self { conn })
@@ -107,6 +122,41 @@ impl Database {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn repairs_checkpointed_file_uris_and_finds_git_root() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("old.db");
+        let repo = temp.path().join("test repo #1");
+        fs::create_dir_all(repo.join(".git"))?;
+        let uri = format!(
+            "file:///{}",
+            repo.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .replace('%', "%25")
+                .replace('#', "%23")
+                .replace('?', "%3F")
+                .replace(' ', "%20")
+        );
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(include_str!("schema.sql"))?;
+        conn.execute(
+            "INSERT INTO sessions(session_id,harness,cwd,started_at,last_event_at)
+                       VALUES ('s','codex',?1,'','')",
+            [format!("{uri}/subdir")],
+        )?;
+        drop(conn);
+        let db = Database::open(&path)?;
+        let (cwd, root): (String, String) =
+            db.conn
+                .query_row("SELECT cwd,repo_root FROM sessions", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+        assert_eq!(Path::new(&cwd), repo.join("subdir"));
+        assert_eq!(Path::new(&root), repo);
+        Ok(())
+    }
 
     #[test]
     fn old_log_only_checkpoints_are_reset_exactly_once() -> Result<()> {

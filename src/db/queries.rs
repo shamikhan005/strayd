@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::Result;
 use rusqlite::params;
 
@@ -6,6 +8,14 @@ use crate::ingest::{
     parser::{ParsedEvent, Usage},
     pricing,
 };
+use crate::proc::OrphanCandidate;
+
+#[derive(Debug, PartialEq)]
+pub struct OrphanRecord {
+    pub process: OrphanCandidate,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+}
 
 pub struct SessionSummary {
     pub session_id: String,
@@ -25,6 +35,89 @@ pub struct SearchHit {
 }
 
 impl Database {
+    /// Return only identities newly inserted by this transaction.
+    pub fn sync_orphan_processes<'a>(
+        &self,
+        orphans: &'a [OrphanCandidate],
+        now: &str,
+    ) -> Result<Vec<&'a OrphanCandidate>> {
+        let tx = self.begin_batch()?;
+        let mut stale = tx
+            .prepare("SELECT pid,start_time_sec FROM orphan_processes")?
+            .query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u64>(1)?)))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        let mut new = Vec::new();
+        {
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO orphan_processes
+                 (pid,start_time_sec,name,cmdline,cwd,repo_root,bound_ports,memory_bytes,
+                  cpu_pct,reason,first_seen_at,last_seen_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)
+                 ON CONFLICT(pid,start_time_sec) DO UPDATE SET
+                    name=excluded.name, cmdline=excluded.cmdline, cwd=excluded.cwd,
+                    repo_root=excluded.repo_root, bound_ports=excluded.bound_ports,
+                    memory_bytes=excluded.memory_bytes, cpu_pct=excluded.cpu_pct,
+                    reason=excluded.reason, last_seen_at=excluded.last_seen_at",
+            )?;
+            for p in orphans {
+                if !stale.remove(&(p.pid, p.start_time_sec)) {
+                    new.push(p);
+                }
+                upsert.execute(params![
+                    p.pid,
+                    p.start_time_sec,
+                    p.name,
+                    p.cmdline,
+                    p.cwd,
+                    p.repo_root,
+                    serde_json::to_string(&p.bound_ports)?,
+                    p.memory_bytes,
+                    p.cpu_pct,
+                    p.reason,
+                    now
+                ])?;
+            }
+            // Use the complete identity, even if two scans share a timestamp.
+            let mut delete = tx.prepare_cached(
+                "DELETE FROM orphan_processes WHERE pid=?1 AND start_time_sec=?2",
+            )?;
+            for identity in stale {
+                delete.execute(identity)?;
+            }
+        }
+        tx.commit()?;
+        Ok(new)
+    }
+
+    pub fn list_orphan_processes(&self) -> Result<Vec<OrphanRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT pid,start_time_sec,name,cmdline,cwd,repo_root,coalesce(bound_ports,'[]'),
+                    memory_bytes,cpu_pct,reason,first_seen_at,last_seen_at
+             FROM orphan_processes ORDER BY pid,start_time_sec",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            records.push(OrphanRecord {
+                process: OrphanCandidate {
+                    pid: row.get(0)?,
+                    start_time_sec: row.get(1)?,
+                    name: row.get(2)?,
+                    cmdline: row.get(3)?,
+                    cwd: row.get(4)?,
+                    repo_root: row.get(5)?,
+                    bound_ports: serde_json::from_str(&row.get::<_, String>(6)?)?,
+                    memory_bytes: row.get(7)?,
+                    cpu_pct: row.get(8)?,
+                    reason: row.get(9)?,
+                },
+                first_seen_at: row.get(10)?,
+                last_seen_at: row.get(11)?,
+            });
+        }
+        Ok(records)
+    }
+
     /// Returns whether this is the first event for the session.
     pub fn upsert_session(&self, e: &ParsedEvent) -> Result<bool> {
         let inserted = self.conn.prepare_cached(
@@ -145,6 +238,40 @@ impl Database {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn snapshots_preserve_first_seen_and_prune_by_process_identity() -> Result<()> {
+        let db = Database::open(Path::new(":memory:"))?;
+        let mut snapshot = [OrphanCandidate {
+            pid: 7,
+            start_time_sec: 99,
+            name: "node".into(),
+            cmdline: "node vite".into(),
+            cwd: Some("work".into()),
+            repo_root: None,
+            bound_ports: vec![3000],
+            memory_bytes: 100,
+            cpu_pct: 1.0,
+            reason: "dead_parent".into(),
+        }];
+        assert_eq!(db.sync_orphan_processes(&snapshot, "a")?, [&snapshot[0]]);
+        snapshot[0].memory_bytes = 200;
+        snapshot[0].cpu_pct = 5.5;
+        snapshot[0].bound_ports = vec![4000, 5000];
+        assert!(db.sync_orphan_processes(&snapshot, "b")?.is_empty());
+        let rows = db.list_orphan_processes()?;
+        assert_eq!(rows[0].process, snapshot[0]);
+        assert_eq!(rows[0].first_seen_at, "a");
+        assert_eq!(rows[0].last_seen_at, "b");
+        snapshot[0].start_time_sec += 1;
+        assert_eq!(db.sync_orphan_processes(&snapshot, "b")?, [&snapshot[0]]);
+        let rows = db.list_orphan_processes()?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].first_seen_at, "b");
+        db.sync_orphan_processes(&[], "b")?;
+        assert!(db.list_orphan_processes()?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn snippets_are_ranked_limited_and_utf8_safe() -> Result<()> {

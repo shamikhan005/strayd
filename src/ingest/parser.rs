@@ -1,6 +1,7 @@
 use std::{collections::HashMap, path::Path};
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -82,10 +83,92 @@ pub fn count(value: &Value) -> i64 {
 #[derive(Default)]
 pub struct RepoCache(HashMap<String, Option<String>>);
 
+fn normalize_cwd(cwd: &str) -> String {
+    let Some(uri) = cwd.strip_prefix("file://") else {
+        return native::path(cwd);
+    };
+    let path = uri.strip_prefix("localhost").unwrap_or(uri);
+    // Do not turn a remote file authority into a local repository lookup.
+    if !path.starts_with('/') || path.starts_with("//") {
+        return cwd.to_owned();
+    }
+    let decoded = percent_decode_str(&path[..path.find(['?', '#']).unwrap_or(path.len())])
+        .decode_utf8_lossy();
+    let path = match decoded.as_bytes() {
+        [b'/', b'a'..=b'z' | b'A'..=b'Z', b':', b'/', ..] => native::drive_uri(&decoded),
+        _ => &decoded,
+    };
+    native::path(path)
+}
+
+#[cfg(windows)]
+mod native {
+    pub fn local_absolute(path: &str) -> bool {
+        !path.starts_with(r"\\") && std::path::Path::new(path).is_absolute()
+    }
+
+    pub fn drive_uri(path: &str) -> &str {
+        &path[1..]
+    }
+
+    pub fn path(path: &str) -> String {
+        let path = path.replace('/', "\\");
+        if path.starts_with(r"\\") {
+            return path;
+        }
+        std::path::Path::new(&path)
+            .components()
+            .collect::<std::path::PathBuf>()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn drive_uri_matches_native_path() {
+        use super::normalize_cwd;
+        let native = r"E:\passive-try\strayd";
+        assert_eq!(
+            normalize_cwd("file:///E:/passive-try/strayd"),
+            normalize_cwd(native)
+        );
+        assert_eq!(normalize_cwd("file:///E:/my%20repo"), r"E:\my repo");
+        assert_eq!(normalize_cwd(r"E:\my%20repo"), r"E:\my%20repo");
+    }
+}
+
+#[cfg(unix)]
+mod native {
+    pub fn local_absolute(path: &str) -> bool {
+        std::path::Path::new(path).is_absolute()
+    }
+
+    pub fn drive_uri(path: &str) -> &str {
+        &path[3..]
+    }
+
+    pub fn path(path: &str) -> String {
+        path.to_owned()
+    }
+
+    #[test]
+    fn local_uri_matches_native_path() {
+        use super::normalize_cwd;
+        assert_eq!(normalize_cwd("file:///home/user/repo"), "/home/user/repo");
+        assert_eq!(normalize_cwd("file:///E:/my%20repo"), "/my repo");
+        assert_eq!(normalize_cwd("/my%20repo"), "/my%20repo");
+    }
+}
+
 impl RepoCache {
+    pub fn resolve(&mut self, cwd: &str) -> (String, Option<String>) {
+        let cwd = normalize_cwd(cwd);
+        let root = self.find(&cwd);
+        (cwd, root)
+    }
+
     fn find(&mut self, cwd: &str) -> Option<String> {
-        // Never resolve logged paths relative to the daemon's own worktree.
-        if !Path::new(cwd).is_absolute() {
+        // Avoid network shares and paths relative to the daemon's own worktree.
+        if !native::local_absolute(cwd) {
             return None;
         }
         if let Some(cached) = self.0.get(cwd) {
@@ -143,13 +226,46 @@ pub fn parse(
                 .to_rfc3339_opts(SecondsFormat::Nanos, true)
         })
         .unwrap_or_default();
-    event.repo_root = event.cwd.as_deref().and_then(|cwd| repos.find(cwd));
+    if let Some(cwd) = &event.cwd {
+        let (path, root) = repos.resolve(cwd);
+        event.cwd = Some(path);
+        event.repo_root = root;
+    }
     Some(event)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parsed_file_uri_uses_the_native_worktree_before_persistence() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        std::fs::create_dir(temp.path().join(".git"))?;
+        let cwd = temp.path().join("child #1");
+        let path = cwd.to_string_lossy().replace('\\', "/");
+        let encoded = percent_encoding::utf8_percent_encode(
+            path.trim_start_matches('/'),
+            percent_encoding::NON_ALPHANUMERIC,
+        );
+        let line = serde_json::json!({
+            "type": "session_meta",
+            "payload": {"id":"test", "cwd":format!("file:///{encoded}")}
+        })
+        .to_string();
+        let event = parse(
+            RawLogLine {
+                harness: "codex",
+                line: &line,
+            },
+            &mut codex::State::default(),
+            &mut RepoCache::default(),
+        )
+        .unwrap();
+        assert_eq!(event.cwd.as_deref(), cwd.to_str());
+        assert_eq!(event.repo_root.as_deref(), temp.path().to_str());
+        Ok(())
+    }
 
     #[test]
     fn caches_nearest_worktree_including_git_files() -> anyhow::Result<()> {
