@@ -16,6 +16,9 @@ use crate::notify::Alerts;
 
 mod claude;
 mod codex;
+mod cursor;
+mod gemini;
+mod opencode;
 pub mod parser;
 pub mod pricing;
 pub mod state;
@@ -26,6 +29,7 @@ pub struct RawLogLine<'a> {
 }
 
 pub struct Tailer {
+    opencode: Option<opencode::Source>,
     db: Database,
     stop: Arc<AtomicBool>,
     repos: parser::RepoCache,
@@ -36,6 +40,7 @@ pub struct Tailer {
 impl Tailer {
     pub fn new(db: Database, stop: Arc<AtomicBool>) -> Self {
         Self {
+            opencode: None,
             db,
             stop,
             repos: parser::RepoCache::default(),
@@ -60,6 +65,9 @@ impl Tailer {
         for (dir, harness) in [
             (&config.claude_projects_dir, "claude"),
             (&config.codex_sessions_dir, "codex"),
+            (&config.gemini_tmp, "gemini"),
+            (&config.cursor_projects_dir, "cursor"),
+            (&config.grok_home, "grok"),
         ] {
             if dir.is_dir() {
                 roots.push((std::path::absolute(dir)?, harness));
@@ -72,6 +80,7 @@ impl Tailer {
 
     pub fn summary(mut self, config: &Config) -> Result<Vec<SessionSummary>> {
         self.scan_roots(&Self::roots(config)?);
+        self.poll_opencode(&config.opencode_db);
         self.evaluate(Utc::now().timestamp_millis())?;
         self.db.list_sessions_summary()
     }
@@ -107,8 +116,11 @@ impl Tailer {
             }
         }
 
-        // Register both watches before scanning so writes during startup are queued.
+        // Register watches before scanning so writes during startup are queued.
         self.scan_roots(&roots);
+        self.poll_opencode(&config.opencode_db);
+        let interval = Duration::from_secs(3);
+        let mut poll = Instant::now() + interval;
         if !self.stop.load(Ordering::Acquire) {
             self.evaluate(Utc::now().timestamp_millis())?;
             let rows = self.db.list_sessions_summary()?;
@@ -125,6 +137,10 @@ impl Tailer {
         let period = Duration::from_secs(2);
         let mut tick = Instant::now() + period;
         while !self.stop.load(Ordering::Acquire) {
+            if Instant::now() >= poll {
+                self.poll_opencode(&config.opencode_db);
+                poll = Instant::now() + interval;
+            }
             if Instant::now() >= tick {
                 if let Err(error) = self.evaluate(Utc::now().timestamp_millis()) {
                     tracing::warn!(%error, "Could not update session states");
@@ -135,7 +151,8 @@ impl Tailer {
                 self.scan_roots(&roots);
             }
             match pending.recv_timeout(
-                tick.saturating_duration_since(Instant::now())
+                tick.min(poll)
+                    .saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(250)),
             ) {
                 Ok(event) => self.handle_event(&roots, event),
@@ -148,17 +165,25 @@ impl Tailer {
 
     fn scan_roots(&mut self, roots: &[(PathBuf, &str)]) {
         for (root, harness) in roots {
-            self.scan(root, harness);
+            self.scan(root, root, harness);
         }
     }
 
-    fn scan(&mut self, root: &Path, harness: &str) {
-        for entry in WalkDir::new(root) {
+    fn poll_opencode(&mut self, path: &Path) {
+        if let Err(error) = opencode::poll(self, path) {
+            tracing::warn!(%error, "Could not poll OpenCode");
+        }
+    }
+
+    fn scan(&mut self, root: &Path, subtree: &Path, harness: &str) {
+        for entry in WalkDir::new(subtree) {
             if self.stop.load(Ordering::Acquire) {
                 break;
             }
             match entry {
-                Ok(entry) if entry.file_type().is_file() => self.process(entry.path(), harness),
+                Ok(entry) if entry.file_type().is_file() => {
+                    self.process(root, entry.path(), harness)
+                }
                 Ok(_) => {}
                 Err(error) => tracing::warn!(%error, "Could not scan log entry"),
             }
@@ -167,7 +192,8 @@ impl Tailer {
 
     fn handle_event(&mut self, roots: &[(PathBuf, &str)], event: Event) {
         for path in event.paths {
-            let Some((_, harness)) = roots.iter().find(|(root, _)| path.starts_with(root)) else {
+            let Some((root, harness)) = roots.iter().find(|(root, _)| path.starts_with(root))
+            else {
                 continue;
             };
             let Ok(metadata) = path.symlink_metadata() else {
@@ -175,7 +201,7 @@ impl Tailer {
                 continue;
             };
             if metadata.is_file() {
-                self.process(&path, harness);
+                self.process(root, &path, harness);
             } else if metadata.is_dir()
                 && matches!(
                     event.kind,
@@ -183,20 +209,50 @@ impl Tailer {
                 )
             {
                 // A new subtree may already contain logs before its watch is active.
-                self.scan(&path, harness);
+                self.scan(root, &path, harness);
             }
         }
     }
 
-    fn process(&mut self, path: &Path, harness: &str) {
-        if path.extension().is_some_and(|ext| ext == "jsonl")
-            && let Err(error) = self.tail_file(path, harness)
-        {
+    fn process(&mut self, root: &Path, path: &Path, harness: &str) {
+        let Ok(relative) = path.strip_prefix(root) else {
+            return;
+        };
+        let ext = path.extension().and_then(|s| s.to_str());
+        let parent = relative.iter().nth(1);
+        match harness {
+            "gemini"
+                if relative.iter().count() != 3
+                    || !parent.is_some_and(|s| s == "chats")
+                    || !path
+                        .file_name()
+                        .is_some_and(|s| s.to_string_lossy().starts_with("session-")) =>
+            {
+                return;
+            }
+            "cursor"
+                if !parent.is_some_and(|s| s == "agent-transcripts")
+                    || relative.iter().count() < 3 =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        let result = match (harness, ext) {
+            ("gemini", Some("json")) => gemini::legacy(self, path),
+            ("grok", Some("jsonl")) => self.tail_file(path, "cursor"),
+            (_, Some("jsonl")) => self.tail_file(path, harness),
+            _ => return,
+        };
+        if let Err(error) = result {
             tracing::warn!(path = %path.display(), %error, "Could not tail log file");
         }
     }
 
     fn tail_file(&mut self, path: &Path, harness: &str) -> Result<()> {
+        // Watch events and directory walks can spell the same path differently.
+        let absolute = std::path::absolute(path)?;
+        let path = absolute.as_path();
         let key = path.to_str().context("log path is not valid UTF-8")?;
         let file = File::open(path)?;
         let metadata = file.metadata()?;
@@ -236,7 +292,7 @@ impl Tailer {
             }
             offset.file_size = size;
             offset.modified_ms = modified_ms;
-            let mut state: codex::State = serde_json::from_str(&offset.parser_state)?;
+            let mut state = parser::State::restore(harness, &offset.parser_state)?;
             let start = u64::try_from(offset.byte_offset)?;
             reader.seek(SeekFrom::Start(start))?;
             let mut chunk = reader.by_ref().take(metadata.len() - start);
@@ -254,10 +310,8 @@ impl Tailer {
                     harness,
                     line: line.trim_end_matches(['\r', '\n']),
                 };
-                if !raw.line.trim().is_empty()
-                    && let Some(event) = parser::parse(raw, &mut state, &mut self.repos)
-                {
-                    Self::persist(&self.db, &event, self.live)?;
+                for event in parser::parse(raw, &mut state, path, &mut self.repos) {
+                    Self::persist(&self.db, event, self.live)?;
                 }
                 offset.byte_offset += i64::try_from(count)?;
                 if offset.byte_offset - start as i64 >= 256 * 1024 {
@@ -277,15 +331,24 @@ impl Tailer {
         Ok(())
     }
 
-    fn persist(db: &Database, event: &parser::ParsedEvent, live: bool) -> Result<()> {
+    fn persist(db: &Database, mut event: parser::ParsedEvent, live: bool) -> Result<()> {
         let harness = event.harness;
-        let new = db.upsert_session(event)?;
-        db.record_activity(event, Utc::now().timestamp_millis(), live)?;
-        if let Some(usage) = &event.usage {
-            db.record_message_usage(event, usage)?;
+        if let Some(key) = &event.message_key {
+            if !db.index_snapshot(&event, key)? {
+                event.signals.clear();
+                event.reset_errors = false;
+                event.had_tool_error = false;
+                event.errors = 0;
+            }
+        } else {
+            for (role, text) in &event.entries {
+                db.insert_transcript_entry(&event.session_id, role, text, &event.timestamp)?;
+            }
         }
-        for (role, text) in &event.entries {
-            db.insert_transcript_entry(&event.session_id, role, text, &event.timestamp)?;
+        let new = db.upsert_session(&event)?;
+        db.record_activity(&event, Utc::now().timestamp_millis(), live)?;
+        if let Some(usage) = &event.usage {
+            db.record_message_usage(&event, usage)?;
         }
         if live && new {
             tracing::info!(harness, session = %event.session_id, "New session");
@@ -462,11 +525,11 @@ mod tests {
         let path = nested.join("session.jsonl");
         fs::write(&path, user("first") + &user("second"))?;
         fs::write(nested.join("ignored.json"), user("ignored"))?;
-        setup(temp.path())?.scan(&root, "claude");
+        setup(temp.path())?.scan(&root, &root, "claude");
         let mut tailer = setup(temp.path())?;
-        tailer.scan(&root, "claude");
+        tailer.scan(&root, &root, "claude");
         append(&path, user("third").as_bytes())?;
-        tailer.scan(&root, "claude");
+        tailer.scan(&root, &root, "claude");
         let hits = tailer
             .db
             .search_transcripts("first OR second OR third OR ignored", 10)?;
@@ -547,6 +610,7 @@ mod tests {
             claude_projects_dir: temp.path().join("projects"),
             codex_sessions_dir: temp.path().join("sessions"),
             db_path: temp.path().join("strayd.db"),
+            ..Config::fixture(temp.path())
         };
         let project = config.claude_projects_dir.join("nested");
         fs::create_dir_all(&project)?;

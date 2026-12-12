@@ -342,6 +342,7 @@ mod tests {
             claude_projects_dir: temp.path().join("claude"),
             codex_sessions_dir: temp.path().join("codex"),
             db_path: temp.path().join("test.db"),
+            ..Config::fixture(temp.path())
         };
         std::fs::create_dir(&config.claude_projects_dir)?;
         std::fs::write(
@@ -377,6 +378,7 @@ mod tests {
                 claude_projects_dir: root.join("projects"),
                 codex_sessions_dir: root.join("sessions"),
                 db_path: root.join("data/strayd.db"),
+                ..Config::fixture(root)
             },
             Alerts::default(),
             Some(0),

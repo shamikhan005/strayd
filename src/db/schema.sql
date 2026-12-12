@@ -43,6 +43,16 @@ CREATE TABLE IF NOT EXISTS message_usage (
 
 CREATE INDEX IF NOT EXISTS usage_by_session ON message_usage(session_id);
 
+-- Incrementally replace mutable messages without retaining a second copy of the text.
+CREATE TABLE IF NOT EXISTS message_snapshots (
+    message_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+    signals_hash INTEGER NOT NULL,
+    entries_hash INTEGER NOT NULL,
+    first_entry INTEGER,
+    last_entry INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS orphan_processes (
     pid INTEGER NOT NULL,
     start_time_sec INTEGER NOT NULL,

@@ -27,6 +27,7 @@ impl Status {
     }
 }
 
+#[derive(Hash)]
 pub enum Signal {
     Start,
     Complete,

@@ -1,7 +1,10 @@
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
 use super::Database;
@@ -253,13 +256,20 @@ impl Database {
                 .query_row([&e.session_id], |row| row.get(0))?,
         };
         let tokens = usage.tokens;
-        let cost = pricing::estimate(&model, tokens);
+        let cost = e
+            .reported_cost
+            .unwrap_or_else(|| pricing::estimate(&model, tokens));
         self.conn
             .prepare_cached(
-                "INSERT OR IGNORE INTO message_usage
+                "INSERT INTO message_usage
              (message_id,session_id,model,input_tokens,output_tokens,cache_read_tokens,
               cache_creation_tokens,est_cost_usd,recorded_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(message_id) DO UPDATE SET
+                model=excluded.model,input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens,
+                cache_read_tokens=excluded.cache_read_tokens,cache_creation_tokens=excluded.cache_creation_tokens,
+                est_cost_usd=excluded.est_cost_usd,recorded_at=excluded.recorded_at
+             WHERE ?10 AND excluded.session_id=message_usage.session_id",
             )?
             .execute(params![
                 usage.message_id,
@@ -270,9 +280,64 @@ impl Database {
                 tokens.cache_read,
                 tokens.cache_creation,
                 cost,
-                e.timestamp
+                e.timestamp,
+                e.message_key.is_some()
             ])?;
         Ok(())
+    }
+
+    // The caller holds the writer transaction. FTS rows for one snapshot are contiguous.
+    pub fn index_snapshot(&self, e: &ParsedEvent, key: &str) -> Result<bool> {
+        fn fingerprint(value: &impl Hash) -> i64 {
+            let mut hash = DefaultHasher::new();
+            value.hash(&mut hash);
+            hash.finish() as i64
+        }
+        let signals = fingerprint(&e.signals);
+        let entries = fingerprint(&e.entries);
+        let previous = self
+            .conn
+            .prepare_cached(
+                "SELECT signals_hash, entries_hash, first_entry, last_entry FROM message_snapshots
+             WHERE message_id=?1 AND session_id=?2",
+            )?
+            .query_row(params![key, e.session_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })
+            .optional()?;
+        let changed = previous.is_none_or(|p| p.0 != signals);
+        if previous.is_some_and(|p| p.1 == entries) || (previous.is_some() && e.entries.is_empty())
+        {
+            if changed && !e.signals.is_empty() {
+                self.conn
+                    .prepare_cached(
+                        "UPDATE message_snapshots SET signals_hash=?2 WHERE message_id=?1",
+                    )?
+                    .execute(params![key, signals])?;
+            }
+            return Ok(changed);
+        }
+        if let Some((_, _, Some(first), Some(last))) = previous {
+            self.conn
+                .prepare_cached("DELETE FROM transcript_fts WHERE rowid BETWEEN ?1 AND ?2")?
+                .execute((first, last))?;
+        }
+        let mut first = None;
+        let mut last = None;
+        for (role, text) in &e.entries {
+            self.insert_transcript_entry(&e.session_id, role, text, &e.timestamp)?;
+            last = Some(self.conn.last_insert_rowid());
+            first = first.or(last);
+        }
+        self.conn.prepare_cached("INSERT OR REPLACE INTO message_snapshots
+            (message_id,session_id,signals_hash,entries_hash,first_entry,last_entry) VALUES (?1,?2,?3,?4,?5,?6)")?
+            .execute(params![key,e.session_id,signals,entries,first,last])?;
+        Ok(changed)
     }
 
     pub fn insert_transcript_entry(
@@ -310,26 +375,28 @@ impl Database {
              GROUP BY s.session_id ORDER BY s.last_event_at DESC,s.session_id",
         )?;
         let rows = stmt.query_map([id], |row| {
+            let harness: String = row.get(1)?;
             let model: String = row.get(3)?;
             let est_cost_usd = row.get(5)?;
             let input_tokens = row.get(4)?;
             let output_tokens = row.get(14)?;
             let cache_read_tokens = row.get(15)?;
             let cache_creation_tokens = row.get(16)?;
+            let total_tokens =
+                input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens;
+            let priced = est_cost_usd != 0.
+                || (pricing::is_priced(&model) && (harness != "cursor" || total_tokens > 0));
             Ok(SessionSummary {
                 session_id: row.get(0)?,
-                harness: row.get(1)?,
+                harness,
                 location: row.get(2)?,
-                priced: est_cost_usd != 0. || pricing::is_priced(&model),
+                priced,
                 model,
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
                 cache_creation_tokens,
-                total_tokens: input_tokens
-                    + output_tokens
-                    + cache_read_tokens
-                    + cache_creation_tokens,
+                total_tokens,
                 est_cost_usd,
                 status: row.get(6)?,
                 cwd: row.get(7)?,

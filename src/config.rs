@@ -7,37 +7,64 @@ use anyhow::{Context, Result};
 pub struct Config {
     pub claude_projects_dir: PathBuf,
     pub codex_sessions_dir: PathBuf,
+    pub opencode_db: PathBuf,
+    pub gemini_tmp: PathBuf,
+    pub cursor_projects_dir: PathBuf,
+    pub grok_home: PathBuf,
     pub db_path: PathBuf,
+}
+
+#[cfg(windows)]
+fn opencode_base(home: &Path, get: &impl Fn(&str) -> Option<PathBuf>) -> PathBuf {
+    get("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData/Local"))
+}
+
+#[cfg(unix)]
+fn opencode_base(home: &Path, get: &impl Fn(&str) -> Option<PathBuf>) -> PathBuf {
+    // OpenCode uses XDG even on macOS.
+    get("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"))
 }
 
 impl Config {
     pub fn load() -> Result<Self> {
         let home = dirs::home_dir().context("could not locate the home directory")?;
-        Self::resolve(
-            &home,
-            dirs::data_dir(),
-            env::var_os("CODEX_HOME").map(PathBuf::from),
-            env::var_os("STRAYD_DB_PATH").map(PathBuf::from),
-        )
+        Self::resolve(&home, dirs::data_dir(), |key| {
+            env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
     }
 
     fn resolve(
         home: &Path,
         data_dir: Option<PathBuf>,
-        codex_home: Option<PathBuf>,
-        db_path: Option<PathBuf>,
+        get: impl Fn(&str) -> Option<PathBuf>,
     ) -> Result<Self> {
-        let db_path = db_path
-            .or_else(|| data_dir.map(|dir| dir.join("strayd").join("strayd.db")))
+        let db_path = get("STRAYD_DB_PATH")
+            .or_else(|| data_dir.map(|dir| dir.join("strayd/strayd.db")))
             .context("could not locate the platform data directory, set STRAYD_DB_PATH")?;
-
         Ok(Self {
-            claude_projects_dir: home.join(".claude").join("projects"),
-            codex_sessions_dir: codex_home
+            claude_projects_dir: home.join(".claude/projects"),
+            codex_sessions_dir: get("CODEX_HOME")
                 .unwrap_or_else(|| home.join(".codex"))
                 .join("sessions"),
+            opencode_db: get("OPENCODE_DATA")
+                .unwrap_or_else(|| opencode_base(home, &get).join("opencode"))
+                .join("opencode.db"),
+            gemini_tmp: get("GEMINI_CLI_HOME")
+                .unwrap_or_else(|| home.join(".gemini"))
+                .join("tmp"),
+            cursor_projects_dir: get("CURSOR_HOME")
+                .unwrap_or_else(|| home.join(".cursor"))
+                .join("projects"),
+            grok_home: get("GROK_HOME").unwrap_or_else(|| home.join(".grok")),
             db_path,
         })
+    }
+
+    #[cfg(test)]
+    pub fn fixture(home: &Path) -> Self {
+        Self::resolve(home, Some(home.into()), |_| None).unwrap()
     }
 }
 
@@ -48,23 +75,36 @@ mod tests {
     #[test]
     fn defaults_use_home_and_platform_data_dir() -> Result<()> {
         let home = Path::new("home");
-        let config = Config::resolve(home, Some("data".into()), None, None)?;
+        let config = Config::resolve(home, Some("data".into()), |key| {
+            matches!(key, "LOCALAPPDATA" | "XDG_DATA_HOME").then(|| "local".into())
+        })?;
         assert_eq!(config.claude_projects_dir, home.join(".claude/projects"));
         assert_eq!(config.codex_sessions_dir, home.join(".codex/sessions"));
+        assert_eq!(config.opencode_db, Path::new("local/opencode/opencode.db"));
+        assert_eq!(config.gemini_tmp, home.join(".gemini/tmp"));
+        assert_eq!(config.cursor_projects_dir, home.join(".cursor/projects"));
+        assert_eq!(config.grok_home, home.join(".grok"));
         assert_eq!(config.db_path, Path::new("data/strayd/strayd.db"));
+        #[cfg(unix)]
+        assert_eq!(
+            Config::fixture(home).opencode_db,
+            home.join(".local/share/opencode/opencode.db")
+        );
         Ok(())
     }
 
     #[test]
     fn overrides_work_without_a_platform_data_dir() -> Result<()> {
-        let config = Config::resolve(
-            Path::new("home"),
-            None,
-            Some("other codex".into()),
-            Some("custom.db".into()),
-        )?;
-        assert_eq!(config.codex_sessions_dir, Path::new("other codex/sessions"));
-        assert_eq!(config.db_path, Path::new("custom.db"));
+        let config = Config::resolve(Path::new("home"), None, |key| Some(key.into()))?;
+        assert_eq!(config.codex_sessions_dir, Path::new("CODEX_HOME/sessions"));
+        assert_eq!(config.opencode_db, Path::new("OPENCODE_DATA/opencode.db"));
+        assert_eq!(config.gemini_tmp, Path::new("GEMINI_CLI_HOME/tmp"));
+        assert_eq!(
+            config.cursor_projects_dir,
+            Path::new("CURSOR_HOME/projects")
+        );
+        assert_eq!(config.grok_home, Path::new("GROK_HOME"));
+        assert_eq!(config.db_path, Path::new("STRAYD_DB_PATH"));
         Ok(())
     }
 }

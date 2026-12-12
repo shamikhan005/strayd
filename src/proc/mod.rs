@@ -27,6 +27,8 @@ const KEYWORDS: &[&str] = &[
     "cursor-agent",
     "opencode",
     "gemini",
+    "grok-build",
+    "grok",
     "mcp",
     "playwright",
     "uvx",
@@ -57,6 +59,16 @@ struct Node<'a> {
     parent: Option<u32>,
     start: u64,
     name: &'a str,
+    args: &'a [std::ffi::OsString],
+}
+
+impl Node<'_> {
+    fn command(&self) -> String {
+        self.args
+            .join(OsStr::new(" "))
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    }
 }
 
 impl<'a> From<&'a Process> for Node<'a> {
@@ -65,6 +77,7 @@ impl<'a> From<&'a Process> for Node<'a> {
             parent: process.parent().map(Pid::as_u32),
             start: process.start_time(),
             name: process.name().to_str().unwrap_or_default(),
+            args: process.cmd(),
         }
     }
 }
@@ -90,8 +103,7 @@ fn candidate(name: &str, cmdline: &str) -> bool {
     }) {
         return false;
     }
-    #[cfg(windows)]
-    if let Some(include) = orphan::candidate_override(&name) {
+    if let Some(include) = orphan::candidate_override(&name, &cmdline) {
         return include;
     }
     KEYWORDS
@@ -222,6 +234,8 @@ mod tests {
     #[test]
     fn matches_insensitive_name_or_args_but_ignores_self_and_empty_commands() {
         assert!(candidate("Claude", "run"));
+        assert!(candidate("grok", "grok run"));
+        assert!(candidate("grok-build", "grok-build mcp"));
         assert!(candidate("node", "Node Tools/Next-Server"));
         assert!(!candidate("strayd.exe", "strayd --codex"));
         assert!(!candidate("codex", "  "));

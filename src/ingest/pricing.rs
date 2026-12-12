@@ -4,6 +4,8 @@ use super::parser::Tokens;
 // Assume 5m Claude / 30m OpenAI writes where the log omits retention.
 // https://platform.claude.com/docs/en/about-claude/pricing
 // https://developers.openai.com/api/docs/pricing and individual model pages.
+// https://ai.google.dev/gemini-api/docs/pricing (standard text rates, December 2026)
+// https://docs.x.ai/developers/pricing
 // More specific variants precede their families.
 const RATES: &[(&str, [f64; 4])] = &[
     ("claude-opus-5-5", [4., 20., 0.2, 5.]),
@@ -61,6 +63,33 @@ const RATES: &[(&str, [f64; 4])] = &[
     ("gpt-4o", [2.5, 10., 1.25, 2.5]),
     ("o3", [2., 8., 0.5, 2.]),
     ("o4-mini", [1.1, 4.4, 0.275, 1.1]),
+    ("gemini-2-5-flash-lite", [0.10, 0.40, 0.01, 0.10]),
+    ("gemini-2-5-flash", [0.30, 2.50, 0.03, 0.30]),
+    ("gemini-2-5-pro", [1.25, 10., 0.125, 1.25]),
+    ("gemini-3-pro", [2., 12., 0.20, 2.]),
+    ("gemini-3-flash", [0.50, 3., 0.05, 0.50]),
+    ("gemini-3-1-pro", [2., 12., 0.20, 2.]),
+    ("gemini-3-1-flash-lite", [0.25, 1.50, 0.025, 0.25]),
+    ("gemini-3-5-flash-lite", [0.30, 2.50, 0.03, 0.30]),
+    ("gemini-3-5-flash", [1.50, 9., 0.15, 1.50]),
+    ("gemini-3-6-flash", [0.75, 3.75, 0.075, 0.75]),
+    ("gemini-3-8-flash", [0.75, 3.75, 0.075, 0.75]),
+    ("gemini-4-carbon", [4., 20., 0.20, 4.]),
+    ("gemini-4-neon", [3., 15., 0.15, 3.]),
+    ("gemini-4-hydrogen", [1.50, 7.50, 0.075, 1.50]),
+    ("grok-build-0-1", [1., 2., 0.20, 1.]),
+    ("grok-4-7-fast", [4., 12., 1., 4.]),
+    ("grok-4-7", [2., 6., 0.50, 2.]),
+    ("grok-4-6", [2., 6., 0.50, 2.]),
+    ("grok-4-5", [2., 6., 0.30, 2.]),
+    ("grok-4-3", [1.25, 2.50, 0.20, 1.25]),
+    ("grok-4-20", [1.25, 2.50, 0.20, 1.25]),
+    ("grok-4-1-fast", [0.20, 0.50, 0.05, 0.20]),
+    ("grok-4-fast", [0.20, 0.50, 0.05, 0.20]),
+    ("grok-code-fast-1", [0.20, 1.50, 0.02, 0.20]),
+    ("grok-4", [3., 15., 0.75, 3.]),
+    ("grok-3-mini", [0.30, 0.50, 0.075, 0.30]),
+    ("grok-3", [3., 15., 0.75, 3.]),
 ];
 
 fn rates_for(model: &str) -> Option<&'static (&'static str, [f64; 4])> {
@@ -77,7 +106,20 @@ fn rates_for(model: &str) -> Option<&'static (&'static str, [f64; 4])> {
             // billing an unknown generation or variant at its family's base price.
             rest.is_empty()
                 || rest.starts_with([':', '[', '@'])
-                || rest.starts_with("-20")
+                || (rest.starts_with("-20")
+                    && rest.as_bytes().get(3).is_some_and(u8::is_ascii_digit))
+                || (prefix.starts_with("gemini-")
+                    && (rest.starts_with("-preview-") || rest == "-001"))
+                || (prefix.starts_with("grok-")
+                    && matches!(
+                        rest,
+                        "-reasoning"
+                            | "-non-reasoning"
+                            | "-0309-reasoning"
+                            | "-0309-non-reasoning"
+                            | "-multi-agent-0309"
+                            | "-0709"
+                    ))
                 || matches!(
                     rest,
                     "-latest" | "-preview" | "-high" | "-low" | "-medium" | "-xhigh"
@@ -96,12 +138,18 @@ pub fn estimate(model: &str, tokens: Tokens) -> f64 {
     let Some((prefix, rates)) = rates_for(model) else {
         return 0.0;
     };
-    let [input, output, read, write] = if *prefix == "claude-haiku-5-5"
-        && tokens.input + tokens.cache_read + tokens.cache_creation > 100_000
-    {
-        [0.5, 2.5, 0.05, 0.625]
-    } else {
-        *rates
+    let prompt = tokens.input + tokens.cache_read + tokens.cache_creation;
+    let [input, output, read, write] = match *prefix {
+        "claude-haiku-5-5" if prompt > 100_000 => [0.5, 2.5, 0.05, 0.625],
+        "gemini-2-5-pro" if prompt > 200_000 => [2.50, 15., 0.25, 2.50],
+        "gemini-3-pro" | "gemini-3-1-pro" if prompt > 200_000 => [4., 18., 0.40, 4.],
+        "grok-4-7-fast" if prompt >= 200_000 => rates.map(|rate| rate * 1.5),
+        "grok-build-0-1" | "grok-4-7" | "grok-4-6" | "grok-4-5" | "grok-4-3" | "grok-4-20"
+            if prompt >= 200_000 =>
+        {
+            rates.map(|rate| rate * 2.)
+        }
+        _ => *rates,
     };
     (tokens.input as f64 * input
         + tokens.output as f64 * output
@@ -113,11 +161,11 @@ pub fn estimate(model: &str, tokens: Tokens) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingest::{claude, codex};
+    use crate::ingest::{claude, codex, gemini};
     use serde_json::json;
 
     #[test]
-    fn only_codex_reported_input_includes_cache_reads() {
+    fn gemini_and_codex_include_reads_in_input_while_claude_excludes_them() {
         let codex = codex::parse(
             &json!({
                 "type":"token_usage_record", "payload":{
@@ -141,6 +189,13 @@ mod tests {
         .unwrap()
         .tokens;
         assert_eq!((codex.input, codex.cache_read), (200_000, 800_000));
+        let gemini = gemini::tokens(&json!({"input":1_000_000,"cached":800_000}));
+        assert_eq!(gemini, codex);
+        assert_eq!(estimate("gemini-2.5-flash", gemini), 0.084);
+        assert_eq!(estimate("gemini-3-pro-preview", gemini), 1.12);
+        assert_eq!(estimate("gemini-4-carbon", gemini), 0.96);
+        assert_eq!(estimate("xai/grok-4.7-fast", gemini), 2.40);
+        assert_eq!(estimate("grok-4.1-fast-reasoning", gemini), 0.08);
         assert_eq!((claude.input, claude.cache_read), (1_000_000, 800_000));
         assert_eq!(estimate("gpt-5", codex), 0.35); // 0.2 × 1.25 + 0.8 × 0.125
         assert_eq!(estimate("claude-sonnet-4-6", claude), 3.24); // 1 × 3 + 0.8 × 0.30

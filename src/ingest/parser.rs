@@ -5,7 +5,29 @@ use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{RawLogLine, claude, codex, state::Signal};
+use super::{RawLogLine, claude, codex, cursor, gemini, state::Signal};
+
+// Keep old Codex checkpoints wire-compatible. Each adapter only decodes its own state.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum State {
+    Claude {},
+    Codex(codex::State),
+    Gemini(gemini::State),
+    Cursor(cursor::State),
+}
+
+impl State {
+    pub fn restore(harness: &str, saved: &str) -> anyhow::Result<Self> {
+        Ok(match harness {
+            "claude" => Self::Claude {},
+            "codex" => Self::Codex(serde_json::from_str(saved)?),
+            "gemini" => Self::Gemini(serde_json::from_str(saved)?),
+            "cursor" => Self::Cursor(serde_json::from_str(saved)?),
+            _ => anyhow::bail!("unsupported harness"),
+        })
+    }
+}
 
 /// All categories are disjoint, including on providers that report nested totals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +45,9 @@ pub struct Usage {
 
 #[derive(Default)]
 pub struct ParsedEvent {
+    // Mutable snapshots can replace an earlier transcript for the same message.
+    pub message_key: Option<String>,
+    pub reported_cost: Option<f64>,
     pub session_id: String,
     pub harness: &'static str,
     pub timestamp: String,
@@ -42,6 +67,45 @@ pub struct ParsedEvent {
 }
 
 impl ParsedEvent {
+    pub fn identify(&mut self, key: String, tokens: Tokens) {
+        if tokens != Tokens::default() {
+            self.usage = Some(Usage {
+                message_id: key.clone(),
+                tokens,
+            });
+        }
+        self.message_key = Some(key);
+    }
+
+    pub fn resolve_path(&mut self, repos: &mut RepoCache) {
+        if let Some(cwd) = &self.cwd {
+            let (path, root) = repos.resolve(cwd);
+            self.cwd = Some(path);
+            self.repo_root = root;
+        }
+    }
+
+    pub fn call_record(&mut self, call: &Value) {
+        let id = string(&call["id"]).or_else(|| string(&call["callId"]));
+        let name = string(&call["name"]).or_else(|| string(&call["function"]["name"]));
+        let input = call
+            .get("args")
+            .or_else(|| call.get("input"))
+            .unwrap_or(&call["function"]["arguments"]);
+        if let Some(name) = name {
+            self.tool_call(id.clone(), name, input);
+        }
+        let failed = failed(call);
+        if failed
+            || matches!(
+                call["status"].as_str(),
+                Some("success" | "completed" | "cancelled")
+            )
+            || !call["result"].is_null()
+        {
+            self.tool_result(id, failed, call.get("error").unwrap_or(&call["result"]));
+        }
+    }
     pub fn turn(&mut self, complete: bool) {
         self.reset_errors = true;
         self.errors = 0;
@@ -82,6 +146,14 @@ impl ParsedEvent {
             }
         }
     }
+}
+
+pub fn failed(value: &Value) -> bool {
+    matches!(value["status"].as_str(), Some("failed" | "error"))
+        || value["is_error"] == true
+        || value["isError"] == true
+        || (!value["error"].is_null() && value["error"] != false)
+        || value["exit_code"].as_i64().is_some_and(|code| code != 0)
 }
 
 pub fn string(value: &Value) -> Option<String> {
@@ -207,11 +279,22 @@ impl RepoCache {
     }
 }
 
+pub fn timestamp(value: &Value) -> String {
+    let date = value
+        .as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .or_else(|| DateTime::from_timestamp_millis(value.as_i64()?));
+    date.map(|dt| dt.to_rfc3339_opts(SecondsFormat::Nanos, true))
+        .unwrap_or_default()
+}
+
 pub fn parse(
     raw: RawLogLine<'_>,
-    state: &mut codex::State,
+    state: &mut State,
+    path: &Path,
     repos: &mut RepoCache,
-) -> Option<ParsedEvent> {
+) -> Vec<ParsedEvent> {
     tracing::debug!(
         harness = raw.harness,
         bytes = raw.line.len(),
@@ -219,40 +302,32 @@ pub fn parse(
     );
     let Ok(row) = serde_json::from_str::<Value>(raw.line) else {
         tracing::debug!(harness = raw.harness, "Skipping malformed JSONL");
-        return None;
+        return Vec::new();
     };
-    let parsed = match raw.harness {
-        "claude" => claude::parse(&row),
-        "codex" => codex::parse(&row, state),
-        _ => None,
+    let mut events: Vec<_> = match state {
+        State::Claude {} => claude::parse(&row).into_iter().collect(),
+        State::Codex(s) => codex::parse(&row, s).into_iter().collect(),
+        State::Cursor(s) => cursor::parse(&row, s, path).into_iter().collect(),
+        State::Gemini(s) => gemini::parse(&row, s, path),
     };
-    let Some(mut event) = parsed else {
+    if events.is_empty() {
         tracing::debug!(
             harness = raw.harness,
             "Skipping unknown or incomplete log event"
         );
-        return None;
-    };
-    let time = if row["type"] == "session_meta" {
-        row["payload"]["timestamp"]
-            .as_str()
-            .or_else(|| row["timestamp"].as_str())
-    } else {
-        row["timestamp"].as_str()
-    };
-    event.timestamp = time
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| {
-            dt.with_timezone(&Utc)
-                .to_rfc3339_opts(SecondsFormat::Nanos, true)
-        })
-        .unwrap_or_default();
-    if let Some(cwd) = &event.cwd {
-        let (path, root) = repos.resolve(cwd);
-        event.cwd = Some(path);
-        event.repo_root = root;
     }
-    Some(event)
+    for event in &mut events {
+        if event.timestamp.is_empty() {
+            let time = if row["type"] == "session_meta" && !row["payload"]["timestamp"].is_null() {
+                &row["payload"]["timestamp"]
+            } else {
+                &row["timestamp"]
+            };
+            event.timestamp = timestamp(time);
+        }
+        event.resolve_path(repos);
+    }
+    events
 }
 
 #[cfg(test)]
@@ -279,9 +354,11 @@ mod tests {
                 harness: "codex",
                 line: &line,
             },
-            &mut codex::State::default(),
+            &mut State::Codex(codex::State::default()),
+            Path::new("test.jsonl"),
             &mut RepoCache::default(),
         )
+        .pop()
         .unwrap();
         assert_eq!(event.cwd.as_deref(), cwd.to_str());
         assert_eq!(event.repo_root.as_deref(), temp.path().to_str());

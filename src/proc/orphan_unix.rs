@@ -27,11 +27,27 @@ const ATTACHED: &[&str] = &[
     "screen",
     "code",
     "cursor",
+    "opencode-desktop",
+    "grok-desktop",
+    "grok-build-desktop",
     "antigravity",
     "zed",
     "idea",
     "idea64",
 ];
+
+pub(super) fn candidate_override(name: &str, cmdline: &str) -> Option<bool> {
+    let app = matches!(name, "opencode" | "grok" | "grok-build" | "grok build")
+        && (cmdline.contains(".app/contents/macos/")
+            || cmdline
+                .split_ascii_whitespace()
+                .any(|arg| matches!(arg, "--desktop" | "--gui")));
+    (app || matches!(
+        name,
+        "opencode-desktop" | "grok-desktop" | "grok-build-desktop"
+    ))
+    .then_some(false)
+}
 
 pub(super) fn classify<'a>(
     mut child: Node<'a>,
@@ -55,7 +71,12 @@ pub(super) fn classify<'a>(
             });
         }
         let name = parent.name.trim_start_matches('-').to_ascii_lowercase();
-        if ATTACHED.contains(&name.as_str()) {
+        if ATTACHED.contains(&name.as_str())
+            || (matches!(
+                name.as_str(),
+                "opencode" | "grok" | "grok-build" | "grok build"
+            ) && candidate_override(&name, &parent.command()) == Some(false))
+        {
             return None;
         }
         if matches!(name.as_str(), "systemd" | "launchd") {
@@ -71,18 +92,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_bundles_are_distinct_from_cli_processes() {
+        assert_eq!(
+            candidate_override(
+                "opencode",
+                "/applications/opencode.app/contents/macos/opencode"
+            ),
+            Some(false)
+        );
+        assert_eq!(candidate_override("grok", "grok mcp"), None);
+    }
+
+    #[test]
     fn distinguishes_attached_reparented_dead_and_reused() {
         let child = Node {
+            args: &[],
             parent: Some(2),
             start: 20,
             name: "node",
         };
         let parent = Node {
+            args: &[],
             parent: Some(3),
             start: 10,
             name: "wrapper",
         };
         let ide = Node {
+            args: &[],
             parent: Some(1),
             start: 5,
             name: "Code",
