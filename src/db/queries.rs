@@ -32,8 +32,14 @@ pub struct SessionSummary {
     pub git_branch: Option<String>,
     pub started_at: String,
     pub last_event_at: String,
+    pub last_tool_name: Option<String>,
     pub consecutive_errors: i64,
     pub model: String,
+    /// Uncached input only, exclusive of both cache categories on all harnesses.
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
     pub total_tokens: i64,
     pub est_cost_usd: f64,
     pub priced: bool,
@@ -294,23 +300,36 @@ impl Database {
     fn session_summaries(&self, id: Option<&str>) -> Result<Vec<SessionSummary>> {
         let mut stmt = self.conn.prepare(
             "SELECT s.session_id,s.harness,coalesce(s.repo_root,s.cwd),coalesce(s.model,''),
-                    coalesce(sum(u.input_tokens+u.output_tokens+u.cache_read_tokens+u.cache_creation_tokens),0),
+                    coalesce(sum(u.input_tokens),0),
                     coalesce(sum(u.est_cost_usd),0.0),s.status,s.cwd,s.repo_root,s.git_branch,
-                    s.started_at,s.last_event_at,s.consecutive_errors
+                    s.started_at,s.last_event_at,s.consecutive_errors,s.last_tool_name,
+                    coalesce(sum(u.output_tokens),0),coalesce(sum(u.cache_read_tokens),0),
+                    coalesce(sum(u.cache_creation_tokens),0)
              FROM sessions s LEFT JOIN message_usage u ON s.session_id=u.session_id
              WHERE ?1 IS NULL OR s.session_id=?1
-             GROUP BY s.session_id ORDER BY s.last_event_at DESC,s.session_id"
+             GROUP BY s.session_id ORDER BY s.last_event_at DESC,s.session_id",
         )?;
         let rows = stmt.query_map([id], |row| {
             let model: String = row.get(3)?;
             let est_cost_usd = row.get(5)?;
+            let input_tokens = row.get(4)?;
+            let output_tokens = row.get(14)?;
+            let cache_read_tokens = row.get(15)?;
+            let cache_creation_tokens = row.get(16)?;
             Ok(SessionSummary {
                 session_id: row.get(0)?,
                 harness: row.get(1)?,
                 location: row.get(2)?,
                 priced: est_cost_usd != 0. || pricing::is_priced(&model),
                 model,
-                total_tokens: row.get(4)?,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                total_tokens: input_tokens
+                    + output_tokens
+                    + cache_read_tokens
+                    + cache_creation_tokens,
                 est_cost_usd,
                 status: row.get(6)?,
                 cwd: row.get(7)?,
@@ -319,6 +338,7 @@ impl Database {
                 started_at: row.get(10)?,
                 last_event_at: row.get(11)?,
                 consecutive_errors: row.get(12)?,
+                last_tool_name: row.get(13)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

@@ -22,12 +22,18 @@ fn total_tokens(t: Tokens) -> i64 {
 }
 
 fn counters(value: &Value) -> Tokens {
-    // Codex includes cache reads/writes in input and reasoning in output.
+    // Normalize both per-response and cumulative input before taking deltas.
+    // Unlike Claude, Codex includes reads and writes in the input count.
     let input = count(&value["input_tokens"]);
-    let cache_read = count(&value["cached_input_tokens"]).min(input);
-    let cache_creation = count(&value["cache_write_input_tokens"]).min(input - cache_read);
+    let cached = value
+        .get("cached_input_tokens")
+        .filter(|v| v.is_number())
+        .unwrap_or(&value["input_tokens_details"]["cached_tokens"]);
+    let cache_read = count(cached).min(input);
+    let uncached = input.saturating_sub(cache_read);
+    let cache_creation = count(&value["cache_write_input_tokens"]).min(uncached);
     Tokens {
-        input: input - cache_read - cache_creation,
+        input: uncached - cache_creation,
         output: count(&value["output_tokens"]),
         cache_read,
         cache_creation,
@@ -51,6 +57,20 @@ impl State {
                 return None;
             }
             let delta = total - self.total;
+            // Some snapshots only split out cache reads on the thread total.
+            // Recover them only when the entire delta agrees with the last response.
+            let reads = current.cache_read - self.counters.cache_read;
+            if tokens.cache_read == 0
+                && reads > 0
+                && reads <= tokens.input
+                && total_tokens(tokens) == delta
+                && current.input - self.counters.input == tokens.input - reads
+                && current.output - self.counters.output == tokens.output
+                && current.cache_creation - self.counters.cache_creation == tokens.cache_creation
+            {
+                tokens.input -= reads;
+                tokens.cache_read = reads;
+            }
             if tokens == Tokens::default() || total_tokens(tokens) > delta {
                 tokens = Tokens {
                     input: (current.input - self.counters.input).max(0),
@@ -305,6 +325,39 @@ fn tool_output(state: &mut State, event: &mut ParsedEvent, payload: &Value, outp
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn nested_cache_reads_are_counted_once_and_bounded_by_input() {
+        let tokens = counters(&json!({
+            "input_tokens":100, "input_tokens_details":{"cached_tokens":75}
+        }));
+        assert_eq!((tokens.input, tokens.cache_read), (25, 75));
+        let tokens = counters(&json!({
+            "input_tokens":100, "cached_input_tokens":110, "cache_write_input_tokens":5,
+            "input_tokens_details":{"cached_tokens":75}
+        }));
+        assert_eq!(
+            (tokens.input, tokens.cache_read, tokens.cache_creation),
+            (0, 100, 0)
+        );
+    }
+
+    #[test]
+    fn cumulative_cache_reads_fill_an_unsplit_last_response() {
+        let mut state = State::default();
+        let mut snapshot = |input, cached| {
+            state.usage(
+                &Value::Null,
+                &json!({"input_tokens":input, "cached_input_tokens":cached}),
+                &json!({"input_tokens":100}),
+            )
+        };
+        let first = snapshot(100, 80).unwrap().tokens;
+        assert_eq!((first.input, first.cache_read), (20, 80));
+        let next = snapshot(200, 110).unwrap().tokens;
+        assert_eq!((next.input, next.cache_read), (70, 30));
+        assert!(snapshot(200, 110).is_none());
+    }
 
     #[test]
     fn mixed_counter_formats_cannot_rebill_a_previous_snapshot() {

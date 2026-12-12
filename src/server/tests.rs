@@ -40,6 +40,7 @@ fn fixture() -> anyhow::Result<Database> {
         timestamp: WHEN.into(),
         cwd: Some("demo".into()),
         git_branch: Some("main".into()),
+        tool: Some("shell".into()),
         harness: "codex",
         model: Some("gpt-5".into()),
         errors: 3,
@@ -107,7 +108,16 @@ async fn health_lists_search_handoff_and_snapshot() -> anyhow::Result<()> {
     assert_eq!(state["sessions"], rows);
     assert_eq!(state["totals"]["total_tokens"], 102);
     assert_eq!(rows[0]["total_tokens"], 102);
-    assert!(rows[0]["est_cost_usd"].as_f64().unwrap() > 0.);
+    assert_eq!(rows[0]["est_cost_usd"], 0.00020375);
+    assert_eq!(rows[0]["input_tokens"], 80);
+    assert_eq!(rows[0]["output_tokens"], 10);
+    assert_eq!(rows[0]["cache_read_tokens"], 10);
+    assert_eq!(rows[0]["cache_creation_tokens"], 2);
+    assert_eq!(rows[0]["session_id"], "a:1");
+    assert_eq!(rows[0]["cwd"], "demo");
+    assert_eq!(rows[0].get("repo_root"), Some(&Value::Null));
+    assert_eq!(rows[0]["started_at"], WHEN);
+    assert_eq!(rows[0]["last_tool_name"], "shell");
     assert_eq!(rows[0]["git_branch"], "main");
     assert_eq!(rows[0]["consecutive_errors"], 3);
     assert_eq!(rows[0]["last_event_at"], WHEN);
@@ -132,7 +142,14 @@ async fn health_lists_search_handoff_and_snapshot() -> anyhow::Result<()> {
     );
     for key in ["git_status", "commits", "diff_stat"] {
         assert_eq!(handoff[key], "");
+        assert!(
+            handoff["unavailable"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(key))
+        );
     }
+    assert!(handoff["markdown"].as_str().unwrap().contains("API equiv."));
     Ok(())
 }
 

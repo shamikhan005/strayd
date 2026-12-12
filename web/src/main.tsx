@@ -1,167 +1,307 @@
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  Activity, Check, CheckCircle2, ChevronDown, CircleDollarSign, Copy, GitBranch,
-  Layers, ListFilter, Network, Search, SquareTerminal, Unplug, X,
+  Activity, ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, CircleDollarSign,
+  Copy, Database, GitBranch, GitCommitHorizontal, GitCompare, Gauge, Info, Layers,
+  Monitor, Network, PanelRight, RefreshCw, Search, SquareTerminal, X,
 } from 'lucide-react'
-import { get, useSnapshot, type Hit, type Orphan, type Session, type Snapshot } from './api'
+import { get, useSnapshot, type Handoff, type Hit, type Orphan, type Session, type Snapshot } from './api'
 import './style.css'
 
 const tabs = [
   { name: 'Fleet', icon: Layers },
-  { name: 'Orphans & Ports', icon: Network },
+  { name: 'Orphans', icon: Network },
   { name: 'Search', icon: Search },
-]
-const statuses = ['working', 'waiting', 'looping', 'idle']
+] as const
+type View = typeof tabs[number]['name']
+type Inspect = (id: string) => void
+const explanation = 'Estimated pay-as-you-go API value — flat-rate subscriptions billed separately.'
 const number = new Intl.NumberFormat('en-US')
-const usd = (n: number) => n > 0 && n < 0.01 ? '<$0.01' : '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+const dollars = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
+const usd = (n: number) => n > 0 && n < 0.01 ? '<$0.01' : dollars.format(n)
+const repo = (s: Session) => s.location.split(/[\\/]/).filter(Boolean).pop() || s.session_id
 
 function timestamp(at: string) {
-  return Number.isFinite(Date.parse(at)) ? new Date(at).toLocaleString() : '-'
+  return Number.isFinite(Date.parse(at)) ? new Date(at).toLocaleString() : '—'
 }
 
 function elapsed(at: string) {
   const seconds = Math.floor((Date.now() - Date.parse(at)) / 1000)
-  if (!Number.isFinite(seconds)) return '-'
-  if (seconds < 5) return 'Just now'
+  if (!Number.isFinite(seconds)) return '—'
+  if (seconds < 5) return 'now'
   if (seconds < 60) return seconds + 's ago'
   if (seconds < 3600) return Math.floor(seconds / 60) + 'm ago'
   if (seconds < 86400) return Math.floor(seconds / 3600) + 'h ago'
   return Math.floor(seconds / 86400) + 'd ago'
 }
 
-function Overview({ totals }: { totals?: Snapshot['totals'] }) {
-  const badges = [
+function cacheHit(sessions: Session[]) {
+  let reads = 0, total = 0
+  for (const s of sessions) {
+    reads += s.cache_read_tokens
+    total += s.input_tokens + s.cache_read_tokens + s.cache_creation_tokens
+  }
+  return total ? (reads * 100 / total).toFixed(1) + '%' : '—'
+}
+
+function Overview({ data }: { data?: Snapshot }) {
+  const totals = data?.totals
+  const counts = [
     ['working', 'Active', totals?.active],
     ['waiting', 'Waiting', totals?.waiting],
     ['looping', 'Looping', totals?.looping],
     ['orphan', 'Orphans', totals?.orphans],
   ] as const
-  return <div className="overview">
-    <div className="metric">
-      <span><Activity size={16}/>Total tokens</span>
-      <strong>{totals ? number.format(totals.total_tokens) : '-'}</strong>
+  return <div className="telemetry">
+    <div><span><Activity/>Tokens</span><strong>{totals ? number.format(totals.total_tokens) : '—'}</strong></div>
+    <div>
+      <span><CircleDollarSign/>API equiv.
+        <button className="info" aria-label={explanation}><Info/><span role="tooltip">{explanation}</span></button>
+      </span>
+      <strong>{data?.sessions.some(s => s.priced) ? usd(data.totals.est_cost_usd) : '—'}</strong>
     </div>
-    <div className="metric">
-      <span><CircleDollarSign size={16}/>Est. USD</span>
-      <strong>{totals ? usd(totals.est_cost_usd) : '-'}</strong>
+    <div title="Cache reads divided by all input tokens, including cache writes">
+      <span><Gauge/>Cache hit %</span><strong>{data ? cacheHit(data.sessions) : '—'}</strong>
     </div>
-    <div className="counts">
-      {badges.map(([color, label, count]) =>
-        <span key={label} className={color}><i/>{label}<b>{count ?? '-'}</b></span>
-      )}
-    </div>
+    {counts.map(([state, label, count]) => <div key={state} className={count ? state : 'idle'}>
+      <span><i/>{label}</span><strong>{count ?? '—'}</strong>
+    </div>)}
   </div>
 }
 
-function Handoff({ id }: { id: string }) {
-  const [state, setState] = useState<'ready' | 'loading' | 'copied' | 'failed'>('ready')
-  const [preview, setPreview] = useState('')
-  const dialog = useRef<HTMLDialogElement>(null)
-  useEffect(() => {
-    if (state === 'copied' || state === 'failed') {
-      const timer = setTimeout(() => setState('ready'), 3000)
-      return () => clearTimeout(timer)
-    }
-  }, [state])
-
-  async function copy() {
-    setState('loading')
-    try {
-      const { markdown } = await get<{ markdown: string }>('sessions/' + encodeURIComponent(id) + '/handoff')
-      try {
-        await navigator.clipboard.writeText(markdown)
-        setState('copied')
-      } catch {
-        setPreview(markdown)
-        dialog.current?.showModal()
-        setState('ready')
-      }
-    } catch {
-      setState('failed')
-    }
-  }
-
-  return <>
-    <button className="copy" onClick={copy} disabled={state === 'loading'}>
-      {state === 'copied' ? <Check/> : <Copy/>}
-      {{ready: 'Copy Handoff', loading: 'Preparing…', copied: 'Copied', failed: 'Retry copy'}[state]}
-    </button>
-    <dialog ref={dialog} aria-label="Session handoff">
-      <div className="toolbar"><h2>Session handoff</h2>
-        <button aria-label="Close" onClick={() => dialog.current?.close()}><X/></button>
-      </div>
-      <p>Clipboard unavailable. Select and copy the Markdown below.</p>
-      <textarea readOnly value={preview} onFocus={e => e.target.select()}/>
-    </dialog>
-  </>
+function Status({ session: s }: { session: Session }) {
+  return <span className={'status ' + s.status} title={s.consecutive_errors + ' consecutive errors'}>
+    <i/>{s.status}
+  </span>
 }
 
-function Filter({ label, values, value, change }: {
-  label: string, values: string[], value: string, change: (v: string) => void
+function Branch({ name }: { name: string | null }) {
+  return name && <span className="tag branch" title={name}><GitBranch/><span className="clip">{name}</span></span>
+}
+
+function Harness({ name }: { name: string }) {
+  return <span className="harness">
+    {name === 'claude' ? <svg viewBox="0 0 16 16" aria-hidden="true">
+      {Array.from({ length: 9 }, (_, i) => <path key={i} d="M8 1V15" transform={'rotate(' + i * 20 + ' 8 8)'} />)}
+    </svg> : <SquareTerminal/>}
+    {name}
+  </span>
+}
+
+function Segments({ label, options, value, change }: {
+  label: string, options: string[], value: string, change: (value: string) => void
 }) {
-  return <label className="filter">
-    {label === 'statuses' ? <ListFilter/> : <SquareTerminal/>}
-    <select aria-label={'Filter by ' + label} value={value} onChange={e => change(e.target.value)}>
-      <option value="">All {label}</option>
-      {values.map(v => <option key={v} value={v}>{v}</option>)}
-    </select>
-    <ChevronDown/>
-  </label>
+  return <div className="segments" role="group" aria-label={'Filter by ' + label}>
+    {['', ...options].map(option => <button key={option} aria-pressed={value === option}
+      onClick={() => change(option)}>
+      {label === 'harness' && option ? <Harness name={option}/> : option === 'working' ? 'Active' : option || 'All'}
+    </button>)}
+  </div>
 }
 
-function Fleet({ sessions }: { sessions: Session[] }) {
+type SortKey = 'total_tokens' | 'est_cost_usd' | 'last_event_at'
+
+function Fleet({ sessions, inspect }: { sessions: Session[], inspect: Inspect }) {
+  const [filter, setFilter] = useState('')
   const [status, setStatus] = useState('')
   const [harness, setHarness] = useState('')
   const [limit, setLimit] = useState(50)
-  const harnesses = [...new Set(sessions.map(s => s.harness))].sort()
-  const rows = sessions.filter(s => (!status || s.status === status) && (!harness || s.harness === harness))
+  const [sort, setSort] = useState<SortKey>('last_event_at')
+  const [descending, setDescending] = useState(true)
+  const query = filter.trim().toLowerCase()
+  const rows = sessions.filter(s => (!status || s.status === status) && (!harness || s.harness === harness) &&
+    (!query || [s.location, s.cwd, s.git_branch, s.model, s.session_id].some(t => t?.toLowerCase().includes(query))))
+  if (sort !== 'last_event_at' || !descending) {
+    rows.sort((a, b) => {
+      if (sort === 'est_cost_usd' && a.priced !== b.priced) return a.priced ? -1 : 1
+      const order = sort === 'last_event_at' ? a[sort].localeCompare(b[sort]) : a[sort] - b[sort]
+      return descending ? -order : order
+    })
+  }
+
+  function heading(key: SortKey, label: string) {
+    const selected = key === sort
+    return <th className={'right ' + key} aria-sort={selected ? descending ? 'descending' : 'ascending' : undefined}>
+      <button title={key === 'est_cost_usd' ? explanation : 'Sort by ' + label} onClick={() => {
+        setDescending(!selected || !descending)
+        setSort(key)
+      }}>
+        {selected && (descending ? <ArrowDown/> : <ArrowUp/>)}{label}
+      </button>
+    </th>
+  }
 
   return <>
     <div className="toolbar">
-      <h1>Sessions <small>{rows.length}</small></h1>
-      <div className="filters">
-        <Filter label="statuses" values={statuses} value={status} change={setStatus}/>
-        <Filter label="harnesses" values={harnesses} value={harness} change={setHarness}/>
-      </div>
+      <label className="field"><Search/><input type="search" aria-label="Filter sessions"
+        value={filter} placeholder="Filter repo, model, branch..." onChange={e => setFilter(e.target.value)}/></label>
+      <Segments label="status" options={['working', 'waiting', 'looping', 'idle']} value={status} change={setStatus}/>
+      <Segments label="harness" options={['claude', 'codex']} value={harness} change={setHarness}/>
     </div>
-    {rows.length ? <div className="panel">
-      <table>
+    <div className="scroll">
+      <table className="fleet" aria-label="Sessions">
         <thead><tr>
-          <th>Status</th><th>Harness</th><th>Repo / branch</th><th>Model</th>
-          <th className="num">Tokens</th><th className="num">Est. USD</th><th>Last activity</th><th/>
+          <th>Status</th><th>Repository / Branch</th><th>Harness</th><th>Model</th>
+          {heading('total_tokens', 'Tokens')}{heading('est_cost_usd', 'API equiv.')}{heading('last_event_at', 'Last event')}
+          <th aria-label="Inspect"/>
         </tr></thead>
-        <tbody>{rows.slice(0, limit).map(s => <tr key={s.session_id}>
-          <td><span className={'pill ' + s.status} title={s.consecutive_errors + ' consecutive errors'}><i/>{s.status}</span></td>
-          <td className="harness" title={s.session_id}>{s.harness}</td>
-          <td title={s.location || s.session_id}>
-            <strong className="truncate">{s.location.split(/[\\/]/).filter(Boolean).pop() || s.session_id}</strong>
-            <div className="branch"><GitBranch size={13}/><span className="truncate" title={s.git_branch ?? ''}>{s.git_branch || '-'}</span></div>
-          </td>
-          <td><span className="model truncate" title={s.model}>{s.model || '-'}</span></td>
-          <td className="num" data-label="Tokens">{number.format(s.total_tokens)}</td>
-          <td className="num" data-label="Est. USD" title={s.priced ? '$' + s.est_cost_usd.toFixed(6) : 'Unpriced model'}>{s.priced ? usd(s.est_cost_usd) : '-'}</td>
-          <td className="muted" title={timestamp(s.last_event_at)}>{elapsed(s.last_event_at)}</td>
-          <td><Handoff id={s.session_id}/></td>
+        <tbody>{rows.slice(0, limit).map(s => <tr key={s.session_id} onClick={() => inspect(s.session_id)}>
+          <td><Status session={s}/></td>
+          <td><div className="repository">
+            <button className="clip" title={s.location || s.session_id} aria-haspopup="dialog"
+              aria-label={'Inspect ' + repo(s) + ' ' + s.session_id}>{repo(s)}</button>
+            <Branch name={s.git_branch}/>
+          </div></td>
+          <td><Harness name={s.harness}/></td>
+          <td className="mono secondary clip" title={s.model}>{s.model || '—'}</td>
+          <td className="num">{number.format(s.total_tokens)}</td>
+          <td className="num" title={s.priced ? '$' + s.est_cost_usd.toFixed(6) : 'Unpriced model'}>{s.priced ? usd(s.est_cost_usd) : '—'}</td>
+          <td className="right muted" title={timestamp(s.last_event_at)}>{elapsed(s.last_event_at)}</td>
+          <td><ChevronRight className="chevron"/></td>
         </tr>)}</tbody>
       </table>
-      {limit < rows.length && <button className="more" onClick={() => setLimit(limit + 50)}>Show more <ChevronDown/></button>}
-    </div> : <div className="empty panel">
-      <Layers/><h2>{sessions.length ? 'No matching sessions' : 'No sessions yet'}</h2>
-      {sessions.length ? <button onClick={() => {setStatus(''); setHarness('')}}>Clear filters</button>
-        : <p>Claude and Codex sessions will appear here as local logs arrive.</p>}
+    </div>
+    {!rows.length && <div className="empty">
+      <Layers/>
+      {sessions.length ? <>No matching sessions<button onClick={() => {setFilter(''); setStatus(''); setHarness('')}}>Clear filters</button></>
+        : <>No sessions yet<span>Waiting for local Claude or Codex logs.</span></>}
     </div>}
+    {rows.length > limit && <button className="more" onClick={() => setLimit(limit + 50)}>Show more <ChevronDown/></button>}
+    {rows.length > 0 && <div className="summary">{Math.min(rows.length, limit)} of {sessions.length} sessions</div>}
   </>
+}
+
+function CopyButton({ text, label, primary = false }: { text: string, label: string, primary?: boolean }) {
+  const [state, setState] = useState<'ready' | 'copied' | 'manual'>('ready')
+  useEffect(() => {
+    if (state !== 'copied') return
+    const timer = setTimeout(() => setState('ready'), 1800)
+    return () => clearTimeout(timer)
+  }, [state])
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text)
+      setState('copied')
+    } catch {
+      setState('manual')
+    }
+  }
+  return <>
+    <button className={primary ? 'primary' : 'short-id'} title={primary ? label : 'Copy session ID · ' + text}
+      onClick={copy} aria-live="polite">
+      {state === 'copied' ? <><Check/>Copied</> : <><Copy/>{label}</>}
+    </button>
+    {state === 'manual' && <label className="fallback">Clipboard unavailable. Copy the selected text.
+      <textarea autoFocus readOnly value={text} onFocus={e => e.target.select()}/>
+    </label>}
+  </>
+}
+
+function GitHandoff({ id }: { id: string }) {
+  const [handoff, setHandoff] = useState<Handoff>()
+  const [error, setError] = useState(false)
+  const [refresh, setRefresh] = useState(0)
+  useEffect(() => {
+    const controller = new AbortController()
+    setError(false)
+    setHandoff(undefined)
+    get<Handoff>('sessions/' + encodeURIComponent(id) + '/handoff', controller.signal)
+      .then(data => { if (!controller.signal.aborted) setHandoff(data) })
+      .catch(() => { if (!controller.signal.aborted) setError(true) })
+    return () => controller.abort()
+  }, [id, refresh])
+  const sections = [
+    ['git_status', 'Working tree', 'Clean', GitBranch],
+    ['commits', 'Recent commits since start', 'No commits', GitCommitHorizontal],
+    ['diff_stat', 'Unstaged diff stat', 'No changes', GitCompare],
+  ] as const
+  return <section className="handoff">
+    <div className="section-title">
+      <h2>Git handoff</h2>
+      <button aria-label="Refresh Git handoff" title="Refresh Git handoff" disabled={!handoff && !error}
+        onClick={() => setRefresh(refresh + 1)}><RefreshCw/></button>
+    </div>
+    {handoff ? <>
+      {sections.map(([key, title, empty, Icon]) => <div key={key}>
+        <h3><Icon/>{title}</h3>
+        <pre>{handoff.unavailable.includes(key) ? 'Unavailable' : handoff[key] || empty}</pre>
+      </div>)}
+      <CopyButton text={handoff.markdown} label="Copy Markdown Handoff" primary/>
+    </> : <p role="status">{error ? 'Could not load the handoff. Try refreshing.' : 'Reading Git status…'}</p>}
+  </section>
+}
+
+function Breakdown({ session: s }: { session: Session }) {
+  const parts = [
+    ['Uncached input', s.input_tokens, 'input'],
+    ['Cache read', s.cache_read_tokens, 'read'],
+    ['Cache creation', s.cache_creation_tokens, 'write'],
+    ['Output', s.output_tokens, 'output'],
+  ] as const
+  return <section>
+    <div className="section-title"><h2>Token breakdown</h2><code>{number.format(s.total_tokens)}</code></div>
+    <svg className="breakdown" viewBox="0 0 100 1" preserveAspectRatio="none" aria-hidden="true">
+      {parts.map(([label, count, key], i) => {
+        const offset = parts.slice(0, i).reduce((sum, part) => sum + part[1], 0)
+        const scale = 100 / (s.total_tokens || 1)
+        return <rect key={key} className={key} x={offset * scale} width={count * scale} height="1"/>
+      })}
+    </svg>
+    <dl>
+      {parts.map(([label, count, key]) => <div key={key}>
+        <dt><span className={'swatch ' + key}/>{label}</dt><dd>{number.format(count)}</dd>
+      </div>)}
+      <div><dt>Cache hit</dt><dd>{cacheHit([s])}</dd></div>
+      <div title={explanation}><dt>API equiv.</dt><dd>{s.priced ? '$' + s.est_cost_usd.toFixed(6) : '—'}</dd></div>
+    </dl>
+  </section>
+}
+
+function Inspector({ session: s, close }: { session: Session, close: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const node = dialog.current!
+    node.showModal()
+    return () => node.close()
+  }, [])
+  return <dialog ref={dialog} aria-label="Session inspector" onCancel={close}
+    onClick={e => { if (e.target === e.currentTarget) close() }}>
+    <div className="drawer">
+      <div className="drawer-bar">
+        <PanelRight/>Session inspector
+        <button aria-label="Close inspector" onClick={close}><kbd>Esc</kbd><X/></button>
+      </div>
+      <section>
+        <div className="section-title">
+          <h1 title={s.location} className="clip">{repo(s)}</h1>
+          <CopyButton text={s.session_id} label={s.session_id.slice(0, 8)}/>
+        </div>
+        <div className="identity"><Status session={s}/><Harness name={s.harness}/><Branch name={s.git_branch}/></div>
+        <dl>
+          <div><dt>Model</dt><dd>{s.model || '—'}</dd></div>
+          <div><dt>Working directory</dt><dd>{s.cwd || '—'}</dd></div>
+          {s.repo_root && s.repo_root !== s.cwd && <div><dt>Repo root</dt><dd>{s.repo_root}</dd></div>}
+          <div><dt>Started</dt><dd>{timestamp(s.started_at)}</dd></div>
+          <div><dt>Last event</dt><dd>{timestamp(s.last_event_at)}</dd></div>
+          <div><dt>Last tool</dt><dd>{s.last_tool_name || '—'}</dd></div>
+          <div><dt>Consecutive errors</dt><dd>{s.consecutive_errors}</dd></div>
+        </dl>
+      </section>
+      <Breakdown session={s}/>
+      <GitHandoff id={s.session_id}/>
+    </div>
+  </dialog>
 }
 
 function Reap({ process, live }: { process: Orphan, live: boolean }) {
   const [state, setState] = useState<'ready' | 'confirm' | 'pending' | 'done' | 'stale' | 'failed'>('ready')
   useEffect(() => {
+    if (!live && state === 'confirm') return setState('ready')
     if (state === 'confirm') {
       const timer = setTimeout(() => setState('ready'), 6000)
       return () => clearTimeout(timer)
     }
-  }, [state])
+  }, [state, live])
 
   async function reap() {
     if (state !== 'confirm') return setState('confirm')
@@ -171,6 +311,7 @@ function Reap({ process, live }: { process: Orphan, live: boolean }) {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ start_time_sec: process.start_time_sec }),
       })
+      if (!response.ok && ![404, 409].includes(response.status)) throw new Error('Reap failed')
       const { outcome } = await response.json()
       setState(outcome === 'Terminated' ? 'done' : 'stale')
     } catch {
@@ -179,8 +320,8 @@ function Reap({ process, live }: { process: Orphan, live: boolean }) {
   }
 
   return <div className="actions">
-    <button className={'danger ' + state} disabled={!live || ['pending', 'done', 'stale'].includes(state)} onClick={reap}>
-      <Unplug/>{ {ready: 'Reap', confirm: 'Confirm ' + process.pid, pending: 'Reaping…', done: 'Reaped', stale: 'Skipped', failed: 'Retry'}[state] }
+    <button className={'danger ' + state} disabled={!live || ['pending', 'done', 'stale'].includes(state)} onClick={reap} onKeyDown={e => { if (e.key === 'Escape') setState('ready') }}>
+      { {ready: 'Reap', confirm: 'Confirm?', pending: 'Reaping…', done: 'Reaped', stale: 'Skipped', failed: 'Retry'}[state] }
     </button>
     {state === 'confirm' && <button aria-label="Cancel" onClick={() => setState('ready')}><X/></button>}
   </div>
@@ -188,27 +329,30 @@ function Reap({ process, live }: { process: Orphan, live: boolean }) {
 
 function Orphans({ rows, live }: { rows: Orphan[], live: boolean }) {
   return <>
-    <div className="toolbar"><h1>Orphans &amp; Ports <small>{rows.length}</small></h1></div>
-    {rows.length ? <div className="panel"><table>
+    <div className="toolbar"><h1>Orphans &amp; Ports</h1><span className="count">{rows.length}</span></div>
+    {rows.length ? <div className="scroll"><table className="orphans">
       <thead><tr>
-        <th>Process</th><th>PID</th><th className="num">RAM</th><th className="num">CPU</th>
-        <th>TCP ports</th><th>Reason</th><th>Repo / cwd</th><th/>
+        <th>Process</th><th>PID</th><th>Listening</th><th className="right">RAM</th>
+        <th className="right">CPU</th><th>Reason</th><th>Repo / cwd</th><th/>
       </tr></thead>
       <tbody>{rows.map(p => <tr key={p.pid + ':' + p.start_time_sec}>
-        <td title={p.cmdline}><strong className="truncate">{p.name}</strong></td>
-        <td className="mono" data-label="PID" title={'First seen ' + timestamp(p.first_seen_at)}>{p.pid}</td>
-        <td className="num" data-label="RAM">{(p.memory_bytes / 1048576).toFixed(1)} MB</td>
-        <td className="num" data-label="CPU">{p.cpu_pct.toFixed(1)}%</td>
-        <td className="ports" data-label="TCP ports">{p.bound_ports.join(', ') || '-'}</td>
-        <td>{p.reason.replaceAll('_', ' ')}</td>
-        <td><span className="truncate muted" title={p.repo_root || p.cwd || ''}>{p.repo_root || p.cwd || '-'}</span></td>
+        <td className="clip" title={p.cmdline}><i className="orphan"/>{p.name}</td>
+        <td className="mono" title={'First seen ' + timestamp(p.first_seen_at)}>{p.pid}</td>
+        <td><div className="ports">{p.bound_ports.map(port => <span className="tag" key={port}>:{port}</span>)}
+          {!p.bound_ports.length && '—'}</div></td>
+        <td className="num">{(p.memory_bytes / 1048576).toFixed(1)} MB</td>
+        <td className="num">{p.cpu_pct.toFixed(1)}%</td>
+        <td><span className="tag">{p.reason}</span></td>
+        <td className="mono clip secondary" title={p.cwd || p.repo_root || ''}>{p.repo_root || p.cwd || '—'}</td>
         <td><Reap process={p} live={live}/></td>
       </tr>)}</tbody>
-    </table></div> : <div className="empty panel"><CheckCircle2/><h2>No orphan processes</h2><p>Monitoring local processes and TCP ports.</p></div>}
+    </table></div> : <div className="empty">
+      <Network/>{live ? 'No stray agent or MCP processes detected — scanning every 5s' : 'Waiting for a live scan…'}
+    </div>}
   </>
 }
 
-function Transcripts() {
+function Transcripts({ sessions, inspect }: { sessions: Session[], inspect: Inspect }) {
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<Hit[]>([])
   const [message, setMessage] = useState('')
@@ -230,41 +374,88 @@ function Transcripts() {
     return () => { clearTimeout(timer); controller.abort() }
   }, [query])
 
+  const byId = new Map(sessions.map(s => [s.session_id, s]))
   return <>
-    <div className="toolbar"><h1>Search transcripts</h1></div>
-    <label className="search"><Search/><input type="search" autoFocus maxLength={512} aria-label="Search local transcripts" placeholder="Search local transcripts…" value={query} onChange={e => setQuery(e.target.value)}/></label>
+    <div className="toolbar">
+      <label className="field command"><Search/>
+        <input id="search" type="search" autoFocus maxLength={512} aria-label="Search local transcripts"
+          placeholder="Search local transcripts..." value={query} onChange={e => setQuery(e.target.value)}/>
+        <kbd>/</kbd>
+      </label>
+    </div>
     <div aria-live="polite">
+      {!query.trim() && <div className="empty"><Search/>Search messages and tools across all sessions</div>}
       {message && <p className="message">{message}</p>}
-      {results.map((hit, i) => <article key={i}>
-        <div><strong>{hit.role}</strong><code>{hit.session_id}</code><time>{timestamp(hit.recorded_at)}</time></div>
-        <p>{hit.snippet.split(/\[([^\]]+)\]/g).map((text, j) => j % 2 ? <mark key={j}>{text}</mark> : text)}</p>
-      </article>)}
+      {results.map((hit, i) => {
+        const session = byId.get(hit.session_id)
+        return <button className="result" key={i} disabled={!session} onClick={() => inspect(hit.session_id)}>
+          <span className="result-meta"><span className="tag">{hit.role}</span>
+            <strong className="clip">{session ? repo(session) : hit.session_id}</strong>
+            <time>{timestamp(hit.recorded_at)}</time><ChevronRight className="chevron"/>
+          </span>
+          <span className="snippet">{hit.snippet.split(/\[([^\]]+)\]/g).map((text, j) =>
+            j % 2 ? <mark key={j}>{text}</mark> : text)}</span>
+        </button>
+      })}
     </div>
   </>
 }
 
 function App() {
   const { data, live } = useSnapshot()
-  const [view, setView] = useState('Fleet')
+  const [view, setView] = useState<View>('Fleet')
+  const [selected, inspect] = useState<string>()
+  const session = data?.sessions.find(s => s.session_id === selected)
+  function switchTo(next: View) {
+    inspect(undefined)
+    setView(next)
+    if (next === 'Search') document.getElementById('search')?.focus()
+  }
+  useEffect(() => {
+    function shortcut(e: KeyboardEvent) {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.defaultPrevented) return
+      if (e.target instanceof HTMLElement && (e.target.matches('input,textarea,select') || e.target.isContentEditable)) return
+      const tab = tabs.find((_, index) => e.key === String(index + 1))
+      if (!tab && e.key !== '/') return
+      e.preventDefault()
+      switchTo(tab?.name ?? 'Search')
+    }
+    window.addEventListener('keydown', shortcut)
+    return () => window.removeEventListener('keydown', shortcut)
+  }, [])
   return <>
     <header>
-      <div className="bar"><div className="wrap">
-        <div className="brand"><img src="/strayd.svg" width="30" height="30" alt=""/>strayd</div>
-        <nav>{tabs.map(({ name, icon: Icon }) =>
-          <button key={name} aria-current={view === name ? 'page' : undefined} onClick={() => setView(name)}>
+      <div className="bar">
+        <div className="brand"><img src="/strayd.svg" width="22" height="22" alt=""/>strayd</div>
+        <nav aria-label="Views">{tabs.map(({ name, icon: Icon }, i) => {
+          const count = name === 'Fleet' ? data?.sessions.length : name === 'Orphans' ? data?.orphans.length : undefined
+          return <button key={name} aria-current={view === name ? 'page' : undefined}
+            aria-keyshortcuts={String(i + 1)} onClick={() => switchTo(name)}>
             <Icon/>{name}
+            {count !== undefined && <span className={'count' + (name === 'Orphans' && count ? ' alarm' : '')}>{count}</span>}
+            <kbd>{i + 1}</kbd>
           </button>
-        )}</nav>
-        <span role="status" className={'connection ' + (live ? 'working' : 'waiting')}><i/>{live ? 'Live' : data ? 'Reconnecting' : 'Connecting'}</span>
-      </div></div>
-      <div className="wrap"><Overview totals={data?.totals}/></div>
+        })}</nav>
+        <div className="connection">
+          <span role="status" className={live ? 'working' : 'idle'}><i/>{live ? 'Live' : data ? 'Reconnecting' : 'Connecting'}</span>
+          <code title="Local SQLite database"><Database/>{location.host}</code>
+        </div>
+      </div>
+      <Overview data={data}/>
     </header>
-    <main className="wrap">
+    <main>
       {!live && <p className="message">{data ? 'Connection lost. Showing the last snapshot.' : 'Connecting to the local daemon…'}</p>}
-      {view === 'Fleet' && data && <Fleet sessions={data.sessions}/>}
-      {view === 'Orphans & Ports' && data && <Orphans rows={data.orphans} live={live}/>}
-      {view === 'Search' && <Transcripts/>}
+      {view === 'Fleet' && data && <Fleet sessions={data.sessions} inspect={inspect}/>}
+      {view === 'Orphans' && data && <Orphans rows={data.orphans} live={live}/>}
+      {view === 'Search' && <Transcripts sessions={data?.sessions ?? []} inspect={inspect}/>}
     </main>
+    <footer>
+      <span><Monitor/>Local only</span>
+      <span><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> Switch view</span>
+      <span><kbd>/</kbd> Search</span>
+      <span><kbd>Esc</kbd> Close inspector</span>
+    </footer>
+    {session && <Inspector key={session.session_id} session={session} close={() => inspect(undefined)}/>}
   </>
 }
 

@@ -117,7 +117,7 @@ impl Tailer {
             tracing::info!(
                 sessions = rows.len(),
                 tokens,
-                est_usd = format_args!("{cost:.4}"),
+                api_equiv_usd = format_args!("{cost:.4}"),
                 "Startup scan complete"
             );
             self.live = true;
@@ -611,6 +611,7 @@ mod tests {
         assert_eq!(rows[0].total_tokens, 135);
         assert!((rows[0].est_cost_usd - 0.0004185).abs() < 1e-12);
         assert_eq!(tailer.db.search_transcripts("sunflower", 10)?.len(), 1);
+        assert_eq!(tailer.db.search_transcripts("example", 10)?[0].role, "tool");
         assert!(tailer.db.search_transcripts("hidden", 10)?.is_empty());
         let copy = temp.path().join("copy.jsonl");
         fs::write(&copy, data.replace("\"s\"", "\"resumed\""))?;
@@ -650,6 +651,10 @@ mod tests {
         let rows = tailer.db.list_sessions_summary()?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].total_tokens, 110);
+        assert_eq!(rows[0].input_tokens, 50);
+        assert_eq!(rows[0].cache_read_tokens, 40);
+        assert_eq!(rows[0].cache_creation_tokens, 10);
+        assert_eq!(rows[0].output_tokens, 10);
         assert_eq!(rows[0].model, "gpt-5.3-codex");
         assert_eq!(rows[0].location, "demo");
         assert!((rows[0].est_cost_usd - 0.000252).abs() < 1e-12);

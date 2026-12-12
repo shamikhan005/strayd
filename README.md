@@ -26,7 +26,9 @@ The local API includes transcript search, command lines, and process termination
 
 ## Develop
 
-Run `cargo run` and `npm --prefix web run dev` in separate terminals. Vite forwards `/api` and `/ws` to port 4747. The dashboard receives snapshots immediately on connection and every two seconds. Active counts working sessions. Estimated USD sums known costs. An unpriced session shows a dash.
+Run `cargo run` and `npm --prefix web run dev` in separate terminals. Vite forwards `/api` and `/ws` to port 4747. The dashboard receives snapshots immediately on connection and every two seconds. Active counts working sessions. API equiv. sums known pay-as-you-go values (`est_cost_usd`). An unpriced session shows a dash.
+
+In `/api/sessions` and WebSocket snapshots, `input_tokens` excludes cache reads and writes for both harnesses. Add `cache_read_tokens` and `cache_creation_tokens` to get total input. Cache hit percentage is reads divided by total input across the selected session or the whole fleet. Output is counted separately.
 
 ```sh
 cargo test

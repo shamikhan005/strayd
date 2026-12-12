@@ -4,14 +4,30 @@ export interface Session {
   session_id: string
   harness: string
   location: string
+  cwd: string
+  repo_root: string | null
   git_branch: string | null
   model: string
   status: string
+  started_at: string
   last_event_at: string
+  last_tool_name: string | null
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  cache_creation_tokens: number
   total_tokens: number
   est_cost_usd: number
   priced: boolean
   consecutive_errors: number
+}
+
+export interface Handoff {
+  markdown: string
+  git_status: string
+  commits: string
+  diff_stat: string
+  unavailable: string[]
 }
 
 export interface Orphan {

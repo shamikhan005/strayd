@@ -187,7 +187,7 @@ fn print_summary(out: &mut impl io::Write, rows: &[SessionSummary]) -> Result<()
     writeln!(
         out,
         "{:<8} {:<10} {:<8} {:<34} {:<24} {:>12} {:>12}",
-        "Harness", "Session", "Status", "Repo/cwd", "Model", "Tokens", "Est USD"
+        "Harness", "Session", "Status", "Repo/cwd", "Model", "Tokens", "API equiv."
     )?;
     for row in rows {
         let location = clipped(&row.location, 34, true);
@@ -210,6 +210,10 @@ fn print_summary(out: &mut impl io::Write, rows: &[SessionSummary]) -> Result<()
             pad = 34 - location.width()
         )?;
     }
+    writeln!(
+        out,
+        "\nEstimated pay-as-you-go API value — flat-rate subscriptions billed separately."
+    )?;
     Ok(())
 }
 
@@ -323,10 +327,13 @@ mod tests {
         let mut buf = Vec::new();
         print_summary(&mut buf, &tailer.summary(&config)?)?;
         let table = String::from_utf8(buf)?;
-        assert_eq!(table.lines().count(), 2);
-        assert!(table.trim_end().ends_with('-'));
+        let (rows, caption) = table.split_once("\n\n").unwrap();
+        assert_eq!(rows.lines().count(), 2);
+        assert!(rows.trim_end().ends_with('-'));
+        assert!(rows.contains("API equiv."));
+        assert!(caption.contains("flat-rate subscriptions billed separately."));
         assert!(table.contains("..."));
-        assert!(table.is_ascii());
+        assert!(rows.is_ascii());
         for value in ["claude", "project", "unknown", "981", "Status", "idle"] {
             assert!(table.contains(value));
         }

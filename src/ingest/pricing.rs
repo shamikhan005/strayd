@@ -90,6 +90,8 @@ pub fn is_priced(model: &str) -> bool {
     rates_for(model).is_some()
 }
 
+/// Parsers supply disjoint buckets. Subtracting cache reads again here
+/// would undercharge Codex and incorrectly discount Claude input.
 pub fn estimate(model: &str, tokens: Tokens) -> f64 {
     let Some((prefix, rates)) = rates_for(model) else {
         return 0.0;
@@ -111,6 +113,38 @@ pub fn estimate(model: &str, tokens: Tokens) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ingest::{claude, codex};
+    use serde_json::json;
+
+    #[test]
+    fn only_codex_reported_input_includes_cache_reads() {
+        let codex = codex::parse(
+            &json!({
+                "type":"token_usage_record", "payload":{
+                    "thread_id":"s", "response_id":"r",
+                    "usage":{"input_tokens":1_000_000,"cached_input_tokens":800_000}
+                }
+            }),
+            &mut codex::State::default(),
+        )
+        .unwrap()
+        .usage
+        .unwrap()
+        .tokens;
+        let claude = claude::parse(&json!({
+            "type":"assistant","sessionId":"s","message":{"id":"m",
+                "usage":{"input_tokens":1_000_000,"cache_read_input_tokens":800_000}
+            }
+        }))
+        .unwrap()
+        .usage
+        .unwrap()
+        .tokens;
+        assert_eq!((codex.input, codex.cache_read), (200_000, 800_000));
+        assert_eq!((claude.input, claude.cache_read), (1_000_000, 800_000));
+        assert_eq!(estimate("gpt-5", codex), 0.35); // 0.2 × 1.25 + 0.8 × 0.125
+        assert_eq!(estimate("claude-sonnet-4-6", claude), 3.24); // 1 × 3 + 0.8 × 0.30
+    }
 
     #[test]
     fn normalized_specific_prefixes_and_unknowns() {

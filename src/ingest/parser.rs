@@ -54,6 +54,8 @@ impl ParsedEvent {
 
     pub fn tool_call(&mut self, id: Option<String>, name: String, input: &Value) {
         self.signals.push(Signal::call(id, &name, input));
+        // Make tools searchable without indexing raw arguments or command output.
+        self.entries.push(("tool", name.clone()));
         self.tool = Some(name);
     }
 

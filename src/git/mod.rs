@@ -11,6 +11,7 @@ pub struct Handoff {
     pub git_status: String,
     pub commits: String,
     pub diff_stat: String,
+    pub unavailable: Vec<&'static str>,
 }
 
 async fn git(dir: &str, args: &[&str]) -> Option<String> {
@@ -115,7 +116,7 @@ pub async fn handoff(session: SessionSummary) -> Handoff {
         "-".into()
     };
     let mut markdown = format!(
-        "# Session handoff\n\n- Session: {} ({})\n- Model: {}\n- Repo: {}\n- Branch: {}\n- Started: {}\n- Status: {}\n- Tokens: {}\n- Est. USD: {}\n",
+        "# Session handoff\n\n- Session: {} ({})\n- Model: {}\n- Repo: {}\n- Branch: {}\n- Started: {}\n- Status: {}\n- Tokens: {}\n- API equiv.: {}\n",
         session.session_id,
         session.harness,
         session.model,
@@ -126,14 +127,23 @@ pub async fn handoff(session: SessionSummary) -> Handoff {
         session.total_tokens,
         cost
     );
-    for (heading, data, empty) in [
-        ("Recent commits since start", &commits, "No commits"),
-        ("Working tree", &status, "Clean"),
-        ("Unstaged diff", &diff, "No changes"),
+    let mut unavailable = Vec::new();
+    for (key, heading, data, empty) in [
+        (
+            "commits",
+            "Recent commits since start",
+            &commits,
+            "No commits",
+        ),
+        ("git_status", "Working tree", &status, "Clean"),
+        ("diff_stat", "Unstaged diff", &diff, "No changes"),
     ] {
         let _ = writeln!(markdown, "\n## {heading}\n");
         match data.as_deref() {
-            None => markdown.push_str("Unavailable\n"),
+            None => {
+                unavailable.push(key);
+                markdown.push_str("Unavailable\n");
+            }
             Some("") => {
                 let _ = writeln!(markdown, "{empty}");
             }
@@ -146,6 +156,7 @@ pub async fn handoff(session: SessionSummary) -> Handoff {
     }
     Handoff {
         markdown,
+        unavailable,
         git_status: status.unwrap_or_default(),
         commits: commits.unwrap_or_default(),
         diff_stat: diff.unwrap_or_default(),
