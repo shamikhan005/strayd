@@ -35,7 +35,7 @@ const KEYWORDS: &[&str] = &[
 ];
 const MAX_HOPS: usize = 16;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, serde::Serialize)]
 pub struct OrphanCandidate {
     pub pid: u32,
     pub start_time_sec: u64,

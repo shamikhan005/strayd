@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use anyhow::Result;
 use rusqlite::params;
+use serde::Serialize;
 
 use super::Database;
 use crate::ingest::{
@@ -12,29 +13,38 @@ use crate::ingest::{
 use crate::notify::Alert;
 use crate::proc::OrphanCandidate;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Serialize)]
 pub struct OrphanRecord {
+    #[serde(flatten)]
     pub process: OrphanCandidate,
     pub first_seen_at: String,
     pub last_seen_at: String,
 }
 
+#[derive(Serialize)]
 pub struct SessionSummary {
     pub status: String,
     pub session_id: String,
     pub harness: String,
     pub location: String,
+    pub cwd: String,
+    pub repo_root: Option<String>,
+    pub git_branch: Option<String>,
+    pub started_at: String,
+    pub last_event_at: String,
+    pub consecutive_errors: i64,
     pub model: String,
     pub total_tokens: i64,
     pub est_cost_usd: f64,
+    pub priced: bool,
 }
 
-#[derive(Debug, PartialEq)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, PartialEq, Serialize)]
 pub struct SearchHit {
     pub session_id: String,
     pub role: String,
     pub snippet: String,
+    pub recorded_at: String,
 }
 
 impl Database {
@@ -274,32 +284,49 @@ impl Database {
     }
 
     pub fn list_sessions_summary(&self) -> Result<Vec<SessionSummary>> {
+        self.session_summaries(None)
+    }
+
+    pub fn session_summary(&self, id: &str) -> Result<Option<SessionSummary>> {
+        Ok(self.session_summaries(Some(id))?.pop())
+    }
+
+    fn session_summaries(&self, id: Option<&str>) -> Result<Vec<SessionSummary>> {
         let mut stmt = self.conn.prepare(
             "SELECT s.session_id,s.harness,coalesce(s.repo_root,s.cwd),coalesce(s.model,''),
                     coalesce(sum(u.input_tokens+u.output_tokens+u.cache_read_tokens+u.cache_creation_tokens),0),
-                    coalesce(sum(u.est_cost_usd),0.0),s.status
+                    coalesce(sum(u.est_cost_usd),0.0),s.status,s.cwd,s.repo_root,s.git_branch,
+                    s.started_at,s.last_event_at,s.consecutive_errors
              FROM sessions s LEFT JOIN message_usage u ON s.session_id=u.session_id
+             WHERE ?1 IS NULL OR s.session_id=?1
              GROUP BY s.session_id ORDER BY s.last_event_at DESC,s.session_id"
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map([id], |row| {
+            let model: String = row.get(3)?;
+            let est_cost_usd = row.get(5)?;
             Ok(SessionSummary {
                 session_id: row.get(0)?,
                 harness: row.get(1)?,
                 location: row.get(2)?,
-                model: row.get(3)?,
+                priced: est_cost_usd != 0. || pricing::is_priced(&model),
+                model,
                 total_tokens: row.get(4)?,
-                est_cost_usd: row.get(5)?,
+                est_cost_usd,
                 status: row.get(6)?,
+                cwd: row.get(7)?,
+                repo_root: row.get(8)?,
+                git_branch: row.get(9)?,
+                started_at: row.get(10)?,
+                last_event_at: row.get(11)?,
+                consecutive_errors: row.get(12)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    // Exposed for local search callers in later stages.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn search_transcripts(&self, query: &str, limit: u32) -> Result<Vec<SearchHit>> {
         let mut stmt = self.conn.prepare(
-            "SELECT session_id,role,snippet(transcript_fts,2,'[',']','…',18)
+            "SELECT session_id,role,snippet(transcript_fts,2,'[',']','…',18),recorded_at
              FROM transcript_fts WHERE transcript_fts MATCH ?1 ORDER BY rank LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![query, limit], |row| {
@@ -307,6 +334,7 @@ impl Database {
                 session_id: row.get(0)?,
                 role: row.get(1)?,
                 snippet: row.get(2)?,
+                recorded_at: row.get(3)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

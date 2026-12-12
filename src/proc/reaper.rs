@@ -21,6 +21,12 @@ fn refresh(sys: &mut System, pid: Pid) -> Option<&Process> {
         .filter(|p| p.pid() == pid && super::is_live(p))
 }
 
+pub(crate) fn start_time_sec(sys: &mut System, pid: u32) -> Option<u64> {
+    refresh(sys, Pid::from_u32(pid))
+        .map(Process::start_time)
+        .filter(|time| *time != 0)
+}
+
 pub fn reap_process(
     sys: &mut System,
     pid: u32,

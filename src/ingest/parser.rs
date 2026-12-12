@@ -176,6 +176,8 @@ mod native {
     }
 }
 
+pub(crate) use native::local_absolute;
+
 impl RepoCache {
     pub fn resolve(&mut self, cwd: &str) -> (String, Option<String>) {
         let cwd = normalize_cwd(cwd);

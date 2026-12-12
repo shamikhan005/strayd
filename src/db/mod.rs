@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 mod queries;
-pub use queries::{OrphanRecord, SessionSummary};
+pub use queries::{OrphanRecord, SearchHit, SessionSummary};
 
 pub struct Database {
     conn: Connection,

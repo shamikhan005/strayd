@@ -5,13 +5,17 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4.46", features = ["serde"] }
 dirs = "7.0.0"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 listeners = "0.6.1"
+mime_guess = "2.0.5"
 notify = "9.0.0"
 notify-rust = "4.19.0"
 percent-encoding = "2.3.2"
 rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
+rust-embed = { version = "8", features = ["debug-embed"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
@@ -23,3 +27,5 @@ walkdir = "3.1.1"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tokio-tungstenite = "0.29"
+tower = { version = "0.5.3", features = ["util"] }

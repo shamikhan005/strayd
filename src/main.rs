@@ -1,8 +1,10 @@
 mod config;
 mod db;
+mod git;
 mod ingest;
 mod notify;
 mod proc;
+mod server;
 
 use std::{
     io::{self, Write},
@@ -33,11 +35,23 @@ async fn main() -> Result<()> {
 
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let notify = !args.iter().any(|arg| arg == "--no-notify");
-    let args = args
+    let mut args = args
         .iter()
         .filter(|arg| *arg != "--no-notify")
         .map(|arg| arg.to_str().context("invalid argument"))
         .collect::<Result<Vec<_>>>()?;
+    let no_web = args.contains(&"--no-web");
+    args.retain(|arg| *arg != "--no-web");
+    let mut port = None;
+    if let Some(i) = args.iter().position(|arg| *arg == "--port") {
+        port = Some(
+            args.get(i + 1)
+                .context("missing --port value")?
+                .parse::<u16>()
+                .context("invalid --port")?,
+        );
+        args.drain(i..=i + 1);
+    }
     match args.as_slice() {
         ["--reap", pid, "--start-time", start] => {
             let pid = pid.parse().context("invalid PID")?;
@@ -62,10 +76,21 @@ async fn main() -> Result<()> {
             } else {
                 Alerts::default()
             };
-            run(Config::load()?, alerts, tokio::signal::ctrl_c()).await
+            let web_port = if no_web {
+                None
+            } else if port.is_some() {
+                port
+            } else {
+                Some(
+                    std::env::var("STRAYD_PORT")
+                        .map_or(Ok(4747), |s| s.parse())
+                        .context("invalid STRAYD_PORT")?,
+                )
+            };
+            run(Config::load()?, alerts, web_port, tokio::signal::ctrl_c()).await
         }
         _ => anyhow::bail!(
-            "Usage: strayd [--no-notify] [--summary | --orphans | --reap <pid> --start-time <sec>]"
+            "Usage: strayd [--no-notify] [--no-web | --port <u16>] [--summary | --orphans | --reap <pid> --start-time <sec>]"
         ),
     }
 }
@@ -86,7 +111,8 @@ fn clipped(value: &str, max: usize, keep_end: bool) -> String {
     if value.width() <= max {
         return value;
     }
-    let mut remaining = max - 1;
+    let dots = ".".repeat(max.min(3));
+    let mut remaining = max - dots.len();
     let fits = |c: &char| {
         let width = c.width().unwrap_or_default();
         if width > remaining {
@@ -97,9 +123,12 @@ fn clipped(value: &str, max: usize, keep_end: bool) -> String {
     };
     if keep_end {
         let tail = value.chars().rev().take_while(fits).collect::<Vec<_>>();
-        format!("…{}", tail.into_iter().rev().collect::<String>())
+        format!("{dots}{}", tail.into_iter().rev().collect::<String>())
     } else {
-        format!("{}…", value.chars().take_while(fits).collect::<String>())
+        format!(
+            "{}{dots}",
+            value.chars().take_while(fits).collect::<String>()
+        )
     }
 }
 
@@ -162,21 +191,23 @@ fn print_summary(out: &mut impl io::Write, rows: &[SessionSummary]) -> Result<()
     )?;
     for row in rows {
         let location = clipped(&row.location, 34, true);
-        let cost = if row.est_cost_usd == 0. && !ingest::pricing::is_priced(&row.model) {
+        let cost = if !row.priced {
             "-".into()
         } else {
             format!("${:.6}", row.est_cost_usd)
         };
         writeln!(
             out,
-            "{:<8} {:<10.10} {:<8} {:<34} {:<24.24} {:>12} {:>12}",
+            "{:<8} {:<10.10} {:<8} {}{:pad$} {:<24.24} {:>12} {:>12}",
             row.harness,
             row.session_id.replace(char::is_control, " "),
             row.status,
             location,
+            "",
             row.model.replace(char::is_control, " "),
             row.total_tokens,
-            cost
+            cost,
+            pad = 34 - location.width()
         )?;
     }
     Ok(())
@@ -185,6 +216,7 @@ fn print_summary(out: &mut impl io::Write, rows: &[SessionSummary]) -> Result<()
 async fn run(
     config: Config,
     alerts: Alerts,
+    web_port: Option<u16>,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
@@ -192,6 +224,18 @@ async fn run(
         Tailer::new(Database::open(&config.db_path)?, Arc::clone(&stop)).with_alerts(alerts);
     let mut db = Database::open(&config.db_path)?;
     let mut scanner = Scanner::new()?;
+    let web = if let Some(port) = web_port {
+        Some(server::bind(port, Database::open(&config.db_path)?).await?)
+    } else {
+        None
+    };
+    let serve = async move {
+        match web {
+            Some(server) => server.await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(serve);
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut worker = tokio::task::spawn_blocking(move || tailer.run(&config));
@@ -200,6 +244,11 @@ async fn run(
         tokio::select! {
             biased;
             result = &mut worker => return result?,
+            result = &mut serve => {
+                stop.store(true, Ordering::Release);
+                worker.await??;
+                return Ok(result?);
+            }
             signal = &mut shutdown => {
                 stop.store(true, Ordering::Release);
                 worker.await??;
@@ -250,7 +299,7 @@ mod tests {
             assert_eq!(a.width(), b.width());
         }
         assert!(row.ends_with("my-repo"));
-        assert_eq!(row.matches('…').count(), 2);
+        assert_eq!(row.matches("...").count(), 2);
         Ok(())
     }
 
@@ -276,6 +325,8 @@ mod tests {
         let table = String::from_utf8(buf)?;
         assert_eq!(table.lines().count(), 2);
         assert!(table.trim_end().ends_with('-'));
+        assert!(table.contains("..."));
+        assert!(table.is_ascii());
         for value in ["claude", "project", "unknown", "981", "Status", "idle"] {
             assert!(table.contains(value));
         }
@@ -293,6 +344,7 @@ mod tests {
                 db_path: root.join("data/strayd.db"),
             },
             Alerts::default(),
+            Some(0),
             async { Ok(()) },
         )
         .await?;
