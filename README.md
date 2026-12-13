@@ -87,4 +87,4 @@ Copy just `target/release/strayd` (Windows `target\release\strayd.exe`). Rebuild
 
 ## License
 
-strayd is licensed under the [MIT License](LICENSE).
+strayd is licensed under the [Apache License, Version 2.0](LICENSE).

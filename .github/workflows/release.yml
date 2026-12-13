@@ -43,10 +43,10 @@ jobs:
       - name: Package Windows binary
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -LiteralPath "$env:BIN_DIR/strayd.exe" -DestinationPath $env:ARCHIVE
+        run: Compress-Archive -LiteralPath "$env:BIN_DIR/strayd.exe", "LICENSE" -DestinationPath $env:ARCHIVE
       - name: Package Unix binary
         if: runner.os != 'Windows'
-        run: tar -czf "$ARCHIVE" -C "$BIN_DIR" strayd
+        run: tar -czf "$ARCHIVE" LICENSE -C "$BIN_DIR" strayd
       - uses: actions/upload-artifact@v7
         with:
           name: strayd-${{ matrix.target }}
